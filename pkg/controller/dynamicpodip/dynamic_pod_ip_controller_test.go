@@ -84,17 +84,26 @@ func newTestFixture(t *testing.T) *testFixture {
 }
 
 func newTestFixtureWithNetworkURL(t *testing.T, networkURL string) *testFixture {
-	return newTestFixtureWithOptions(t, networkURL, true)
+	return newTestFixtureWithOptions(t, networkURL, true, true)
 }
 
 // newTestFixtureWithoutResolver builds the controllers as StartControllers
 // does when --enable-multi-networking is off: no Network/GKENetworkParamSet
 // informers and a nil resolver.
 func newTestFixtureWithoutResolver(t *testing.T) *testFixture {
-	return newTestFixtureWithOptions(t, testNetworkURL, false)
+	return newTestFixtureWithOptions(t, testNetworkURL, false, true)
 }
 
-func newTestFixtureWithOptions(t *testing.T, networkURL string, withResolver bool) *testFixture {
+// newTestFixtureMultiNetworkOnly builds the status controller as
+// StartControllers does in a multi-networking cluster without Adaptive Cluster
+// IPAM: a resolver is present but the spec controller is off, so a
+// NodeNetworkConfig is wanted only while the node participates in a Ready
+// additional Network.
+func newTestFixtureMultiNetworkOnly(t *testing.T) *testFixture {
+	return newTestFixtureWithOptions(t, testNetworkURL, true, false)
+}
+
+func newTestFixtureWithOptions(t *testing.T, networkURL string, withResolver, nncAlwaysWanted bool) *testFixture {
 	kubeClient := k8sfake.NewSimpleClientset()
 	nncClient := nncfake.NewSimpleClientset()
 	networkClient := networkfake.NewSimpleClientset()
@@ -144,11 +153,17 @@ func newTestFixtureWithOptions(t *testing.T, networkURL string, withResolver boo
 
 	var networkInformerFactory networkinformers.SharedInformerFactory
 	var networkResolver *NetworkResolver
+	var statusCtrl *NodeNetworkConfigStatusController // wired into the resolver as StartControllers does
+	var specCtrl *NodeNetworkConfigSpecController     // wired into the resolver as StartControllers does
 	if withResolver {
 		networkInformerFactory = networkinformers.NewSharedInformerFactory(networkClient, 0)
 		networkResolver = NewNetworkResolver(
 			networkInformerFactory.Networking().V1().Networks(),
 			networkInformerFactory.Networking().V1().GKENetworkParamSets(),
+			func() {
+				statusCtrl.EnqueueAllNodes()
+				specCtrl.EnqueueAllNodes()
+			},
 		)
 	}
 
@@ -196,7 +211,7 @@ func newTestFixtureWithOptions(t *testing.T, networkURL string, withResolver boo
 
 	gceCache := NewGCECache(loader, 10*time.Second, fakeClock)
 
-	statusCtrl := NewStatusController(
+	statusCtrl = NewStatusController(
 		kubeClient,
 		nncClient,
 		nncInformer.Lister(),
@@ -205,9 +220,10 @@ func newTestFixtureWithOptions(t *testing.T, networkURL string, withResolver boo
 		gceCache,
 		fakeClock,
 		networkResolver,
+		nncAlwaysWanted,
 	)
 
-	specCtrl := NewSpecController(
+	specCtrl = NewSpecController(
 		kubeClient,
 		nncClient,
 		nncInformer,
@@ -1650,9 +1666,29 @@ func TestStatusController_RequeuesWhenNodeNotReady(t *testing.T) {
 		t.Fatalf("Failed to create NodeNetworkConfig: %v", err)
 	}
 
+	// Case 1: the Node does not exist (for example, it was deleted while queued).
+	// Status controller watches Nodes via nodeInformer, so it must drop the key
+	// rather than leaking it in the workqueue forever.
+	if err := f.statusCtrl.syncNode(testNodeName); err != nil {
+		t.Fatalf("Expected nil when the node is missing, got %T: %v", err, err)
+	}
+	f.statusCtrl.queue.Add(testNodeName)
+	f.statusCtrl.processNextWorkItem()
+	if got := f.statusCtrl.queue.NumRequeues(testNodeName); got != 0 {
+		t.Errorf("Expected missing-node key to be forgotten (0 requeues), got %d requeues", got)
+	}
+	if got := f.statusCtrl.queue.Len(); got != 0 {
+		t.Errorf("Expected status queue to be empty after dropping missing node, got len %d", got)
+	}
+
+	// Case 2: the Node exists but has not been assigned a ProviderID yet.
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNodeName}}
+	if _, err := f.kubeClient.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create Node: %v", err)
+	}
 	err := f.statusCtrl.syncNode(testNodeName)
 	if _, ok := err.(*nodeNotReadyError); !ok {
-		t.Fatalf("Expected *nodeNotReadyError when the node is missing, got %T: %v", err, err)
+		t.Fatalf("Expected *nodeNotReadyError when ProviderID is empty, got %T: %v", err, err)
 	}
 
 	f.statusCtrl.queue.Add(testNodeName)

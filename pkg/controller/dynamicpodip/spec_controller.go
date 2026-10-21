@@ -27,6 +27,7 @@ import (
 	nncinformers "github.com/GoogleCloudPlatform/gke-networking-api/client/nodenetworkconfig/informers/externalversions/nodenetworkconfig/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	coreinformers "k8s.io/client-go/informers/core/v1"
@@ -174,6 +175,24 @@ func (c *NodeNetworkConfigSpecController) enqueueNodeNetworkConfig(obj interface
 		return
 	}
 	c.queue.Add(key)
+}
+
+// EnqueueAllNodes enqueues every existing `NodeNetworkConfig` in `nncLister` so
+// changes to `Network` or `GKENetworkParamSet` readiness or definitions re-trigger
+// reconciliation without waiting for `NodeNetworkConfig` spec changes or backoff.
+// Safe to call on a `nil` controller.
+func (c *NodeNetworkConfigSpecController) EnqueueAllNodes() {
+	if c == nil || c.queue == nil {
+		return
+	}
+	nncs, err := c.nncLister.List(labels.Everything())
+	if err != nil {
+		runtime.HandleError(fmt.Errorf("%s: failed to list NodeNetworkConfigs after a network change: %v", c.name, err))
+		return
+	}
+	for _, nnc := range nncs {
+		c.queue.Add(nnc.Name)
+	}
 }
 
 // Run starts the spec controller workers.

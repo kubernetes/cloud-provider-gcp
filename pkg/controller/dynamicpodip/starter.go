@@ -118,11 +118,21 @@ func StartControllers(
 
 	var networkInformerFactory networkinformers.SharedInformerFactory
 	var networkResolver *NetworkResolver
+	// Declared ahead of the resolver so that its onChange function can refer
+	// to the controllers before they exist. `EnqueueAllNodes` is `nil`-safe, and
+	// the informers that drive `onChange` are not started until after the
+	// controllers have been assigned below.
+	var statusCtrl *NodeNetworkConfigStatusController
+	var specCtrl *NodeNetworkConfigSpecController
 	if opts.NetworkClient != nil {
 		networkInformerFactory = networkinformers.NewSharedInformerFactory(opts.NetworkClient, 0)
 		networkResolver = NewNetworkResolver(
 			networkInformerFactory.Networking().V1().Networks(),
 			networkInformerFactory.Networking().V1().GKENetworkParamSets(),
+			func() {
+				statusCtrl.EnqueueAllNodes()
+				specCtrl.EnqueueAllNodes()
+			},
 		)
 	}
 
@@ -133,7 +143,6 @@ func StartControllers(
 	gceCache := NewGCECache(loader, 10*time.Second, clock.RealClock{})
 
 	var statusTrigger StatusTrigger = &NoopStatusTrigger{}
-	var statusCtrl *NodeNetworkConfigStatusController
 
 	if opts.PopulateNodeNetworkConfig {
 		klog.Info("Initializing NodeNetworkConfig Status Controller")
@@ -146,6 +155,9 @@ func StartControllers(
 			gceCache,
 			clock.RealClock{},
 			networkResolver,
+			// With the spec controller on, Metis is present and needs a
+			// NodeNetworkConfig on every node.
+			opts.EnableDynamicPodIPController,
 		)
 		statusTrigger = statusCtrl
 		SetStatusTrigger(statusTrigger)
@@ -176,7 +188,7 @@ func StartControllers(
 			rangeProvider = refresher
 		}
 
-		specCtrl := NewSpecController(
+		specCtrl = NewSpecController(
 			kubeClient,
 			nncClient,
 			nncInformer,
