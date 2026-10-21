@@ -24,13 +24,10 @@ import (
 	"k8s.io/cloud-provider-gcp/providers/gce"
 )
 
-// nodeNotReadyError is returned by a controller's syncNode when the Node backing a
-// NodeNetworkConfig has not registered yet, or has registered but does not yet have a ProviderID.
-//
-// This is an expected, transient condition while a node is bootstrapping, so callers requeue the
-// key with backoff instead of treating it as a controller error. Requeuing matters because neither
-// controller watches Nodes: if the key were simply forgotten, nothing would ever reconcile that
-// node again and its NodeNetworkConfig would stay unpopulated indefinitely.
+// nodeNotReadyError is returned when the Node backing a reconciliation has not
+// registered yet (for controllers that do not watch Nodes) or exists without a
+// Spec.ProviderID yet. Callers requeue the key with backoff instead of treating
+// it as a controller error.
 type nodeNotReadyError struct {
 	nodeName string
 	reason   string
