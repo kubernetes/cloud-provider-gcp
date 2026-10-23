@@ -18,6 +18,7 @@ package dynamicpodip
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"net"
 
@@ -265,22 +266,34 @@ func (c *NodeNetworkConfigSpecController) reconcile(ctx context.Context, nnc *nn
 		return fmt.Errorf("failed to update status condition to Updating: %w", err)
 	}
 
-	// Execute GCE VM alias IP mutations
+	// Execute GCE VM alias IP mutations across all networks rather than
+	// returning early on the first failure so one broken network does not starve
+	// unrelated networks on the same node.
+	var (
+		netErrs       []error
+		mutatedAny    bool
+		succeededNets = sets.NewString()
+	)
 	for _, network := range changes.Networks() {
 		networkURL, err := resolveGCENetworkURL(c.gceCloud, c.networkResolver, network, ifaces)
 		if err != nil {
 			klog.Errorf("Network %q is not supported for dynamic pod IP on node %q: %v", network, nnc.Name, err)
-			c.updateStatusError(ctx, nnc.DeepCopy(), string(nncv1.NodeNetworkConfigInvalidParametersReason), fmt.Sprintf("Network %q is not supported: %v", network, err))
-			return fmt.Errorf("network %q is not supported: %w", network, err)
+			netErrs = append(netErrs, fmt.Errorf("network %q is not supported: %w", network, err))
+			continue
 		}
 		netChanges := changes.GetNetwork(network)
 
-		candidateRanges := c.candidateRanges(network, networkURL, ifaces)
+		sel, err := c.rangeSelectionFor(network, networkURL, ifaces)
+		if err != nil {
+			klog.Errorf("Cannot allocate for network %q on node %q: %v", network, nnc.Name, err)
+			netErrs = append(netErrs, fmt.Errorf("cannot allocate for network %q: %w", network, err))
+			continue
+		}
 
-		klog.Infof("Applying GCE mutations for node %q, network %q (URL=%q): additions=%v, removals=%v, candidateRanges=%v",
-			nnc.Name, network, networkURL, netChanges.additions, netChanges.removals, candidateRanges)
+		klog.Infof("Applying GCE mutations for node %q, network %q (URL=%q): additions=%v, removals=%v, range=%q, candidateRanges=%v",
+			nnc.Name, network, networkURL, netChanges.additions, netChanges.removals, sel.Range, sel.Candidates)
 
-		err = c.backend.Mutate(ctx, providerID, networkURL, netChanges.additions, netChanges.removals, candidateRanges)
+		err = c.backend.Mutate(ctx, providerID, networkURL, netChanges.additions, netChanges.removals, sel)
 		// Invalidate the cached GCE observation for this node whenever a
 		// mutation is attempted so that subsequent spec reconciles or
 		// workqueue retries do not reuse pre-mutation state within the
@@ -288,55 +301,121 @@ func (c *NodeNetworkConfigSpecController) reconcile(ctx context.Context, nnc *nn
 		c.gceCache.Invalidate(nnc.Name)
 		if err != nil {
 			klog.Errorf("GCE mutation failed for node %q network %q: %v", nnc.Name, network, err)
-			c.updateStatusError(ctx, nnc.DeepCopy(), string(nncv1.NodeNetworkConfigInvalidParametersReason), fmt.Sprintf("GCE mutation failed: %v", err))
-			return fmt.Errorf("failed GCE mutation for network %q: %w", network, err)
+			netErrs = append(netErrs, fmt.Errorf("failed GCE mutation for network %q: %w", network, err))
+			continue
 		}
+		mutatedAny = true
+		succeededNets.Insert(network)
 	}
 
-	// Trigger status controller. Do this before the prune so that publishing the
-	// new GCE state is never gated on a spec write succeeding.
-	c.statusTrigger.EnqueueNode(nnc.Name)
+	// Trigger status controller if any GCE mutation succeeded, so publishing the
+	// new GCE state is never blocked by another network's error or a prune
+	// failure.
+	if mutatedAny {
+		c.statusTrigger.EnqueueNode(nnc.Name)
+	}
 
-	// Every removal above succeeded, so the instance now holds the ranges we
-	// started with minus those. Derived rather than re-read: a fresh GCE read
-	// here would cost a round trip and could also observe ranges added by this
-	// pass, whose CIDRs we cannot know until the next reconcile anyway.
+	// Only subtract removals for networks whose Mutate succeeded; networks that
+	// failed retain their entries in ReleasableCIDRs for retry.
 	postMutation := c.gceCIDRSet(ifaces)
 	for _, network := range changes.Networks() {
+		if !succeededNets.Has(network) {
+			continue
+		}
 		for _, removed := range changes.GetNetwork(network).removals {
 			postMutation.Delete(cidrKey(network, removed))
 		}
 	}
 
-	return c.pruneReleasableCIDRs(ctx, nnc, postMutation)
+	var pruneErr error
+	if mutatedAny {
+		pruneErr = c.pruneReleasableCIDRs(ctx, nnc, postMutation)
+	}
+
+	if len(netErrs) > 0 {
+		aggNetErr := stderrors.Join(netErrs...)
+		c.updateStatusError(ctx, nnc.DeepCopy(), string(nncv1.NodeNetworkConfigInvalidParametersReason), aggNetErr.Error())
+		if pruneErr != nil {
+			return stderrors.Join(append(netErrs, pruneErr)...)
+		}
+		return aggNetErr
+	}
+	return pruneErr
 }
 
-// candidateRanges returns the secondary range names GCE may allocate a new
-// alias range from for network on this node, or nil to let GCE choose.
+// rangeSelectionFor decides which subnet secondary range(s) a new Pod CIDR
+// for network may be allocated from on this node. See rangeSelection for why
+// the two cases differ.
 //
-// Additional networks take them from their GKENetworkParamSet, whose
-// PodIPv4Ranges all belong to its single VPCSubnet. The default network does
-// not: the GNP controller folds every node pool's gke-np-default-pod-range
-// label into the default GNP as a flat, cross-subnet union, so on a node
-// outside the cluster default subnet that list names ranges its nic0 cannot
-// allocate from. The rangeProvider is subnet-qualified, so it goes first for
-// "default", and is also all there is in Adaptive Cluster IPAM without
-// multi-networking, where no Network CRs exist. Each path falls back to the
-// other if it comes up empty.
-func (c *NodeNetworkConfigSpecController) candidateRanges(network, networkURL string, ifaces []*networkInterface) []string {
-	var gnpRanges []string
-	if params, ok := c.networkResolver.LookupNetworkParams(network); ok {
-		gnpRanges = params.PodIPv4RangeNames
+// Additional non-PSC networks are pinned to the single secondary range already
+// on the node for that network. The node pool's --additional-pod-network names
+// exactly one pod-ipv4-range per network and Cluster Server provisions the
+// instance template with it, so the range on the interface *is* the user's
+// choice, and it is read from there rather than from the `GKENetworkParamSet`:
+// the GNP's `podIPv4Ranges` is a membership set that may legitimately list more
+// ranges than this node pool uses, and nothing forces the two to agree. Finding
+// no such range, or more than one, means the node is not in the shape the
+// template guarantees, and allocation is refused rather than guessed.
+//
+// PSC additional networks (`NetworkAttachment` set) allocate alias IPs from the
+// attachment subnetwork's primary IP range with no `SubnetworkRangeName`, so
+// `rangeSelectionFor` returns an empty `rangeSelection` rather than requiring a
+// secondary range name on the interface.
+//
+// The default network takes candidates from the subnet-qualified
+// rangeProvider (the cluster's additionalPodRangesConfig, as Cluster Server
+// passes it in --multi-secondary-ranges). The default GNP is deliberately not
+// used: the GNP controller folds every node pool's gke-np-default-pod-range
+// label into it as a flat, cross-subnet union, so on a node outside the
+// cluster default subnet it names ranges nic0 cannot allocate from. If the
+// provider has nothing, the ranges already in use on the interface -- which
+// are in its subnet by construction -- are offered instead; failing that the
+// choice is left to GCE, as before multi-networking support.
+type drainingAwareRangeProvider interface {
+	HasSubnetworkConfig(subnetwork string) bool
+	IsRangeDraining(subnetwork, rangeName string) bool
+}
+
+// filterNonDraining excludes any range explicitly marked DRAINING for
+// subnetwork before falling back to ranges already in use on the interface.
+func filterNonDraining(ranges []string, subnetwork string, provider drainingAwareRangeProvider) []string {
+	var kept []string
+	for _, r := range ranges {
+		if !provider.IsRangeDraining(subnetwork, r) {
+			kept = append(kept, r)
+		}
 	}
-	isDefault := networkv1.IsDefaultNetwork(network)
-	if !isDefault && len(gnpRanges) > 0 {
-		return gnpRanges
+	return kept
+}
+
+func (c *NodeNetworkConfigSpecController) rangeSelectionFor(network, networkURL string, ifaces []*networkInterface) (rangeSelection, error) {
+	inUse := c.rangeNamesInUse(network, ifaces)
+
+	if !networkv1.IsDefaultNetwork(network) {
+		if c.networkResolver != nil {
+			if params, ok := c.networkResolver.LookupNetworkParams(network); ok && params.NetworkAttachment != "" {
+				// PSC interfaces allocate alias IPs from the attachment
+				// subnetwork's primary IP range and carry no
+				// `SubnetworkRangeName`. Return an empty `rangeSelection`
+				// instead of failing when `inUse` is empty.
+				return rangeSelection{}, nil
+			}
+		}
+		switch len(inUse) {
+		case 1:
+			return rangeSelection{Range: inUse[0]}, nil
+		case 0:
+			return rangeSelection{}, fmt.Errorf("no secondary range for network %q is present on the node, so the node pool's range for it cannot be determined", network)
+		default:
+			return rangeSelection{}, fmt.Errorf("secondary ranges %v for network %q are present on the node; expected exactly one", inUse, network)
+		}
 	}
 
+	targetSubnet := subnetworkForURL(networkURL, ifaces)
 	var fromProvider []string
 	if c.rangeProvider != nil {
 		if subProvider, ok := c.rangeProvider.(SubnetworkCandidateRangeProvider); ok {
-			fromProvider = subProvider.GetCandidateRangesForSubnetwork(subnetworkForURL(networkURL, ifaces))
+			fromProvider = subProvider.GetCandidateRangesForSubnetwork(targetSubnet)
 		} else if ranges, err := c.rangeProvider.GetCandidateRanges(); err != nil {
 			klog.Warningf("Failed to retrieve candidate pod secondary ranges for network %q: %v", network, err)
 		} else {
@@ -344,9 +423,51 @@ func (c *NodeNetworkConfigSpecController) candidateRanges(network, networkURL st
 		}
 	}
 	if len(fromProvider) > 0 {
-		return fromProvider
+		return rangeSelection{Candidates: fromProvider}, nil
 	}
-	return gnpRanges
+	if drainingProvider, ok := c.rangeProvider.(drainingAwareRangeProvider); ok {
+		// If the provider explicitly configures ranges for this subnetwork and
+		// returned no ACTIVE candidates (e.g. all ranges are DRAINING), do not
+		// fall back to inUse.
+		if drainingProvider.HasSubnetworkConfig(targetSubnet) {
+			return rangeSelection{}, nil
+		}
+		inUse = filterNonDraining(inUse, targetSubnet, drainingProvider)
+	}
+	if len(inUse) > 0 {
+		return rangeSelection{Candidates: inUse}, nil
+	}
+	return rangeSelection{}, nil
+}
+
+// rangeNamesInUse returns, sorted and without duplicates, the subnet secondary
+// range names of the Pod CIDRs (alias IP ranges and AliasNetworkEndpoints) on
+// the node that are attributed to network. Pod CIDRs with no range name --
+// allocated from a subnet's primary range -- are not counted.
+func (c *NodeNetworkConfigSpecController) rangeNamesInUse(network string, ifaces []*networkInterface) []string {
+	names := sets.NewString()
+	for _, iface := range ifaces {
+		if iface == nil {
+			continue
+		}
+		for _, r := range iface.AliasIPRanges {
+			if r.SubnetworkRangeName == "" {
+				continue
+			}
+			if n, err := resolveKubernetesNetworkName(c.networkResolver, iface, r.SubnetworkRangeName); err == nil && n == network {
+				names.Insert(r.SubnetworkRangeName)
+			}
+		}
+		for _, ane := range iface.ANEs {
+			if ane.SubnetworkRangeName == "" {
+				continue
+			}
+			if n, err := resolveKubernetesNetworkName(c.networkResolver, iface, ane.SubnetworkRangeName); err == nil && n == network {
+				names.Insert(ane.SubnetworkRangeName)
+			}
+		}
+	}
+	return names.List()
 }
 
 // subnetworkForURL returns the subnetwork of the interface that
