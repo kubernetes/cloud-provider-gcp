@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package main
+package app
 
 import (
 	"context"
@@ -32,7 +32,7 @@ import (
 	nodeipamconfig "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/config"
 	"k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/ipam"
 	utilnode "k8s.io/cloud-provider-gcp/pkg/util/node"
-	"k8s.io/cloud-provider/app"
+	cloudapp "k8s.io/cloud-provider/app"
 	cloudcontrollerconfig "k8s.io/cloud-provider/app/config"
 	genericcontrollermanager "k8s.io/controller-manager/app"
 	"k8s.io/controller-manager/controller"
@@ -45,7 +45,7 @@ type nodeIPAMController struct {
 	publishedCIDRStore              *dynamicpodip.PublishedPodCIDRStore
 }
 
-func (nodeIpamController *nodeIPAMController) startNodeIpamControllerWrapper(initContext app.ControllerInitContext, completedConfig *cloudcontrollerconfig.CompletedConfig, cloud cloudprovider.Interface) app.InitFunc {
+func (nodeIpamController *nodeIPAMController) startNodeIpamControllerWrapper(initContext cloudapp.ControllerInitContext, completedConfig *cloudcontrollerconfig.CompletedConfig, cloud cloudprovider.Interface) cloudapp.InitFunc {
 	errors := nodeIpamController.nodeIPAMControllerOptions.Validate()
 	if len(errors) > 0 {
 		klog.Fatal("NodeIPAM controller values are not properly set.")
@@ -70,7 +70,7 @@ func (nodeIpamController *nodeIPAMController) startNodeIpamControllerWrapper(ini
 // because nodeipam relies on dynamicpodip to populate PublishedPodCIDRStore.
 func validateNodeIPAMDynamicPodIPConfig(controllers []string, nodeIPAMConfig nodeipamconfig.NodeIPAMControllerConfiguration) error {
 	if nodeIPAMConfig.EnableMultiNetworking && nodeIPAMConfig.PopulateNodeNetworkConfig {
-		disabledByDefault := app.ControllersDisabledByDefault.Clone()
+		disabledByDefault := cloudapp.ControllersDisabledByDefault.Clone()
 		disabledByDefault.Insert("dynamicpodip")
 		if !genericcontrollermanager.IsControllerEnabled("dynamicpodip", disabledByDefault, controllers) {
 			return fmt.Errorf("dynamicpodip controller must be enabled when --enable-multi-networking is set with --populate-node-network-config or --enable-dynamic-pod-ip-controller")

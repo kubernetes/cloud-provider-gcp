@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package main
+package app
 
 import (
 	"context"
@@ -26,7 +26,7 @@ import (
 	cloudprovider "k8s.io/cloud-provider"
 	dynamicpodip "k8s.io/cloud-provider-gcp/pkg/controller/dynamicpodip"
 	gce "k8s.io/cloud-provider-gcp/providers/gce"
-	"k8s.io/cloud-provider/app"
+	cloudapp "k8s.io/cloud-provider/app"
 	cloudcontrollerconfig "k8s.io/cloud-provider/app/config"
 	genericcontrollermanager "k8s.io/controller-manager/app"
 	"k8s.io/controller-manager/controller"
@@ -34,12 +34,12 @@ import (
 )
 
 func startDynamicPodIPControllerWrapper(
-	initContext app.ControllerInitContext,
+	initContext cloudapp.ControllerInitContext,
 	completedConfig *cloudcontrollerconfig.CompletedConfig,
 	cloud cloudprovider.Interface,
 	enableMultiNetworking bool,
 	publishedCIDRStore *dynamicpodip.PublishedPodCIDRStore,
-) app.InitFunc {
+) cloudapp.InitFunc {
 	return func(ctx context.Context, controllerContext genericcontrollermanager.ControllerContext) (controller.Interface, bool, error) {
 		return startDynamicPodIPController(completedConfig, ctx, cloud, enableMultiNetworking, publishedCIDRStore)
 	}

@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"testing"
@@ -8,7 +8,7 @@ import (
 	"k8s.io/client-go/rest"
 	cloudprovider "k8s.io/cloud-provider"
 	nodeipamconfig "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/config"
-	"k8s.io/cloud-provider/app"
+	cloudapp "k8s.io/cloud-provider/app"
 	cloudcontrollerconfig "k8s.io/cloud-provider/app/config"
 	"k8s.io/cloud-provider/config"
 	genericcontrollermanager "k8s.io/controller-manager/app"
@@ -308,7 +308,7 @@ func TestStartNodeIpamControllerWrapper_DoesNotMutateSharedConfig(t *testing.T) 
 	completed := (&cloudcontrollerconfig.Config{}).Complete()
 	completed.ComponentConfig.Generic.Controllers = []string{"*"}
 
-	initFn := ctrl.startNodeIpamControllerWrapper(app.ControllerInitContext{}, completed, &fakeCloudProvider{})
+	initFn := ctrl.startNodeIpamControllerWrapper(cloudapp.ControllerInitContext{}, completed, &fakeCloudProvider{})
 
 	// Wrapper construction runs even when nodeipam is disabled (e.g. multi-tenancy)
 	// and must not mutate the shared NodeIPAMControllerConfiguration.
