@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -63,6 +64,8 @@ import (
 const (
 	// ProviderName is the official const representation of the Google Cloud Provider
 	ProviderName = "gce"
+
+	componentVersionEnv = "COMPONENT_VERSION"
 
 	k8sNodeRouteTag = "k8s-node-route"
 
@@ -597,6 +600,17 @@ func clientOptions(ts oauth2.TokenSource) ([]option.ClientOption, error) {
 	return opts, nil
 }
 
+// gceUserAgent builds the User-Agent string supplied to Google API clients.
+// When COMPONENT_VERSION is set (e.g. via the Downward API from the
+// components.gke.io/component-version pod annotation on GKE), it includes
+// gke-cloud-controller-manager/<version> while preserving the Kubernetes/<semver> prefix.
+func gceUserAgent(k8sVersion string) string {
+	if v := strings.TrimSpace(os.Getenv(componentVersionEnv)); v != "" {
+		return fmt.Sprintf("Kubernetes/%s (gke-cloud-controller-manager/%s)", k8sVersion, v)
+	}
+	return fmt.Sprintf("Kubernetes/%s (%s %s)", k8sVersion, runtime.GOOS, runtime.GOARCH)
+}
+
 // CreateGCECloud creates a Cloud object using the specified parameters.
 // If no networkUrl is specified, loads networkName via rest call.
 // If no tokenSource is specified, uses FindDefaultCredentials.
@@ -612,7 +626,7 @@ func CreateGCECloud(config *CloudConfig) (*Cloud, error) {
 
 	// Create a user-agent header append string to supply to the Google API
 	// clients, to identify Kubernetes as the origin of the GCP API calls.
-	userAgent := fmt.Sprintf("Kubernetes/%s (%s %s)", version, runtime.GOOS, runtime.GOARCH) // e.g. "Kubernetes/v1.18.0 (linux amd64)"
+	userAgent := gceUserAgent(version)
 
 	// Use ProjectID for NetworkProjectID, if it wasn't explicitly set.
 	if config.NetworkProjectID == "" {
