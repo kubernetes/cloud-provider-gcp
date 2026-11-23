@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"net"
 	"reflect"
-	"strings"
 	"time"
 
 	networkv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/network/v1"
@@ -41,6 +40,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	informers "k8s.io/client-go/informers/core/v1"
@@ -101,13 +101,23 @@ type cloudCIDRAllocator struct {
 	networksSynced cache.InformerSynced
 	gnpsSynced     cache.InformerSynced
 
-	recorder          record.EventRecorder
-	queue             workqueue.RateLimitingInterface
+	recorder record.EventRecorder
+	queue    workqueue.RateLimitingInterface
+	// capacityQueue reconciles node networking.gke.io.networks/*.IP extended
+	// resources independently of GCE instance reconciliation when
+	// populateNodeNetworkConfig is enabled.
+	capacityQueue     workqueue.RateLimitingInterface
 	nodeTopologyQueue *TaskQueue
 
 	stackType             clusterStackType
 	enableMultiNetworking bool
-	defaultNetworkName    string
+	// populateNodeNetworkConfig delegates L3 network pod CIDR discovery and NNC
+	// publication to dynamicpodip while nodeipam reconciles .IP node capacity.
+	populateNodeNetworkConfig bool
+	defaultNetworkName        string
+	// cidrStore caches pod CIDRs published for L3 networks by dynamicpodip and
+	// triggers capacityQueue reconciliation when a node's published CIDRs change.
+	cidrStore *dynamicpodip.PublishedPodCIDRStore
 }
 
 var _ CIDRAllocator = (*cloudCIDRAllocator)(nil)
@@ -162,14 +172,36 @@ func NewCloudCIDRAllocator(client clientset.Interface, cloud cloudprovider.Inter
 			),
 			workqueue.RateLimitingQueueConfig{Name: workqueueName},
 		),
-		stackType:             stackType,
-		enableMultiNetworking: enableMultiNetworking,
-		defaultNetworkName:    allocatorParams.DefaultNetworkName,
+		stackType:                 stackType,
+		enableMultiNetworking:     enableMultiNetworking,
+		populateNodeNetworkConfig: allocatorParams.PopulateNodeNetworkConfig,
+		defaultNetworkName:        allocatorParams.DefaultNetworkName,
+		cidrStore:                 allocatorParams.PublishedCIDRStore,
+	}
+	if ca.usesNNCCapacity() {
+		if ca.cidrStore == nil {
+			ca.cidrStore = dynamicpodip.NewPublishedPodCIDRStore()
+		}
+		ca.capacityQueue = workqueue.NewRateLimitingQueueWithConfig(
+			workqueue.NewMaxOfRateLimiter(
+				workqueue.NewItemExponentialFailureRateLimiter(updateRetryTimeout, maxUpdateRetryTimeout),
+				&workqueue.BucketRateLimiter{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
+			),
+			workqueue.RateLimitingQueueConfig{Name: "cidrallocator_capacity"},
+		)
 	}
 
 	nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: nodeutil.CreateAddNodeHandler(ca.AllocateOrOccupyCIDR),
+		AddFunc: nodeutil.CreateAddNodeHandler(func(node *v1.Node) error {
+			if ca.usesNNCCapacity() {
+				ca.enqueueCapacity(node.Name)
+			}
+			return ca.AllocateOrOccupyCIDR(node)
+		}),
 		UpdateFunc: nodeutil.CreateUpdateNodeHandler(func(oldNode, newNode *v1.Node) error {
+			if ca.usesNNCCapacity() && nodeNeedsCapacitySync(oldNode, newNode) {
+				ca.enqueueCapacity(newNode.Name)
+			}
 			if newNode.Spec.PodCIDR == "" {
 				return ca.AllocateOrOccupyCIDR(newNode)
 			}
@@ -182,7 +214,7 @@ func NewCloudCIDRAllocator(client clientset.Interface, cloud cloudprovider.Inter
 			}
 
 			// Process Node if multi-network related information changed
-			if nodeMultiNetworkChanged(oldNode, newNode) {
+			if nodeMultiNetworkChangedForAllocator(oldNode, newNode, ca.usesNNCCapacity()) {
 				return ca.AllocateOrOccupyCIDR(newNode)
 			}
 
@@ -227,10 +259,7 @@ func NewCloudCIDRAllocator(client clientset.Interface, cloud cloudprovider.Inter
 				return
 			}
 			klog.V(0).Infof("Received Network (%s) create event", nw.Name)
-			err := ca.NetworkToNodes(nil)
-			if err != nil {
-				klog.Errorf("Error while adding Nodes to queue: %v", err)
-			}
+			ca.requeueNodesForMultiNetwork(nil)
 		},
 		UpdateFunc: func(origOldObj, origNewObj interface{}) {
 			oldNet := origOldObj.(*networkv1.Network)
@@ -239,19 +268,16 @@ func NewCloudCIDRAllocator(client clientset.Interface, cloud cloudprovider.Inter
 			newStatus := meta.IsStatusConditionTrue(newNet.Status.Conditions, readyCond)
 			if meta.IsStatusConditionTrue(oldNet.Status.Conditions, readyCond) != newStatus {
 				klog.V(0).Infof("Received Network (%s) update event", newNet.Name)
-				var err error
-				if newStatus {
-					// Networks that Ready condition switched to True, we need to discover
-					// it on every node
-					err = ca.NetworkToNodes(nil)
-				} else {
-					// Networks that Ready condition switched to False, we need to remove
-					// it only from nodes using it
-					err = ca.NetworkToNodes(newNet)
+				var target *networkv1.Network
+				if !newStatus {
+					target = newNet
 				}
-				if err != nil {
-					utilruntime.HandleError(fmt.Errorf("error while adding Nodes to queue: %v", err))
-				}
+				ca.requeueNodesForMultiNetwork(target)
+				return
+			}
+			if ca.usesNNCCapacity() && newStatus && !ca.isDefaultNetwork(newNet.Name) && networkSpecAffectsMultiNetwork(oldNet, newNet) {
+				klog.V(2).Infof("Received Network (%s) spec update affecting capacity/interfaces", newNet.Name)
+				ca.requeueNodesForMultiNetwork(nil)
 			}
 		},
 		DeleteFunc: func(originalObj interface{}) {
@@ -269,12 +295,24 @@ func NewCloudCIDRAllocator(client clientset.Interface, cloud cloudprovider.Inter
 				}
 			}
 			klog.V(0).Infof("Received Network (%s) delete event", network.Name)
-			err := ca.NetworkToNodes(network)
-			if err != nil {
-				klog.Errorf("Error while adding Nodes to queue: %v", err)
-			}
+			ca.requeueNodesForMultiNetwork(network)
 		},
 	})
+
+	if ca.usesNNCCapacity() && gnpInformer != nil {
+		gnpInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc: func(obj interface{}) { ca.enqueueNodesForGNP(obj) },
+			UpdateFunc: func(origOldObj, origNewObj interface{}) {
+				oldGNP, oldOK := origOldObj.(*networkv1.GKENetworkParamSet)
+				newGNP, newOK := origNewObj.(*networkv1.GKENetworkParamSet)
+				if oldOK && newOK && reflect.DeepEqual(oldGNP.Spec, newGNP.Spec) {
+					return
+				}
+				ca.enqueueNodesForGNP(newGNP)
+			},
+			DeleteFunc: func(obj interface{}) { ca.enqueueNodesForGNP(obj) },
+		})
+	}
 
 	// register Cloud CIDR Allocator metrics
 	registerCloudCidrAllocatorMetrics()
@@ -300,6 +338,9 @@ func (ca *cloudCIDRAllocator) Run(stopCh <-chan struct{}) {
 	ctx, cancelFn := context.WithCancel(context.Background())
 	defer cancelFn()
 	defer ca.queue.ShutDown()
+	if ca.capacityQueue != nil {
+		defer ca.capacityQueue.ShutDown()
+	}
 	klog.Infof("Starting cloud CIDR allocator")
 	defer klog.Infof("Shutting down cloud CIDR allocator")
 
@@ -314,6 +355,15 @@ func (ca *cloudCIDRAllocator) Run(stopCh <-chan struct{}) {
 
 	for i := 0; i < cidrUpdateWorkers; i++ {
 		go wait.UntilWithContext(ctx, ca.runWorker, time.Second)
+	}
+	if ca.usesNNCCapacity() && ca.capacityQueue != nil {
+		if ca.cidrStore != nil {
+			ca.cidrStore.RegisterListener(ca.enqueueCapacity)
+		}
+		for i := 0; i < cidrUpdateWorkers; i++ {
+			go wait.UntilWithContext(ctx, ca.runCapacityWorker, time.Second)
+		}
+		ca.enqueueAllNodesCapacity()
 	}
 
 	if enableNodeTopology {
@@ -343,6 +393,102 @@ func (ca *cloudCIDRAllocator) AllocateOrOccupyCIDR(node *v1.Node) error {
 	klog.V(4).Infof("Putting node %s into the work queue", node.Name)
 	ca.queue.Add(node.Name)
 	return nil
+}
+
+// enqueueCapacity queues nodeName for asynchronous multi-network .IP capacity
+// reconciliation without triggering GCE API calls.
+func (ca *cloudCIDRAllocator) enqueueCapacity(nodeName string) {
+	if ca.capacityQueue != nil {
+		ca.capacityQueue.Add(nodeName)
+	}
+}
+
+// usesNNCCapacity reports whether `NodeNetworkConfig`-driven multi-network
+// `.IP` capacity reconciliation is active. Requiring `enableMultiNetworking`
+// prevents single-network Adaptive Cluster IPAM clusters from starting capacity
+// workers or watching multi-network CRDs.
+func (ca *cloudCIDRAllocator) usesNNCCapacity() bool {
+	return ca.enableMultiNetworking && ca.populateNodeNetworkConfig
+}
+
+// enqueueNodesForGNP requeues nodes only when `obj` is a `GKENetworkParamSet`
+// referenced by at least one `Ready` non-default `Network`.
+func (ca *cloudCIDRAllocator) enqueueNodesForGNP(obj interface{}) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	gnp, ok := obj.(*networkv1.GKENetworkParamSet)
+	if !ok || gnp == nil {
+		return
+	}
+	if !ca.isGNPReferencedByReadyAdditionalNetwork(gnp.Name) {
+		return
+	}
+	ca.requeueNodesForMultiNetwork(nil)
+}
+
+func (ca *cloudCIDRAllocator) isGNPReferencedByReadyAdditionalNetwork(gnpName string) bool {
+	networks, err := ca.networksLister.List(labels.Everything())
+	if err != nil {
+		klog.Warningf("Failed to list networks for GKENetworkParamSet %q event, requeueing nodes: %v", gnpName, err)
+		return true
+	}
+	for _, nw := range networks {
+		if ca.isDefaultNetwork(nw.Name) {
+			continue
+		}
+		if !meta.IsStatusConditionTrue(nw.Status.Conditions, string(networkv1.NetworkConditionStatusReady)) {
+			continue
+		}
+		ref := nw.Spec.ParametersRef
+		if ref != nil && ref.Name == gnpName {
+			return true
+		}
+	}
+	return false
+}
+
+// requeueNodesForMultiNetwork re-enqueues affected nodes onto ca.queue for GCE
+// annotation/interface reconciliation and, when usesNNCCapacity holds,
+// enqueues all nodes onto ca.capacityQueue to refresh .IP capacity.
+func (ca *cloudCIDRAllocator) requeueNodesForMultiNetwork(network *networkv1.Network) {
+	if err := ca.NetworkToNodes(network); err != nil {
+		utilruntime.HandleError(fmt.Errorf("error while adding Nodes to queue: %v", err))
+	}
+	if ca.usesNNCCapacity() {
+		ca.enqueueAllNodesCapacity()
+	}
+}
+
+func (ca *cloudCIDRAllocator) runCapacityWorker(ctx context.Context) {
+	for ca.processNextCapacityItem(ctx) {
+	}
+}
+
+func (ca *cloudCIDRAllocator) processNextCapacityItem(_ context.Context) bool {
+	key, quit := ca.capacityQueue.Get()
+	if quit {
+		return false
+	}
+	defer ca.capacityQueue.Done(key)
+
+	nodeName, ok := key.(string)
+	if !ok {
+		return true
+	}
+	if err := ca.syncNodeIPCapacity(nodeName); err != nil {
+		if ca.capacityQueue.NumRequeues(key) < updateMaxRetries {
+			klog.Warningf("Error syncing multi-network IP capacity for node %q, retrying: %v", nodeName, err)
+			ca.capacityQueue.AddRateLimited(key)
+			return true
+		}
+		klog.Errorf("Dropping capacity sync for node %q after max retries: %v", nodeName, err)
+		ca.capacityQueue.Forget(key)
+		utilruntime.HandleError(err)
+		return true
+	}
+	ca.capacityQueue.Forget(key)
+	return true
 }
 
 func (ca *cloudCIDRAllocator) runWorker(ctx context.Context) {
@@ -495,7 +641,9 @@ func (ca *cloudCIDRAllocator) updateCIDRAllocation(nodeName string) error {
 		return err
 	}
 
-	if !reflect.DeepEqual(node.Annotations, oldNode.Annotations) || !reflect.DeepEqual(node.Status.Capacity, oldNode.Status.Capacity) {
+	annotationsChanged := !reflect.DeepEqual(node.Annotations, oldNode.Annotations)
+	capacityChanged := !ca.usesNNCCapacity() && !reflect.DeepEqual(node.Status.Capacity, oldNode.Status.Capacity)
+	if annotationsChanged || capacityChanged {
 		// retain old north interfaces annotation
 		var oldNorthInterfacesAnnotation networkv1.NorthInterfacesAnnotation
 		if ann, exists := oldNode.Annotations[networkv1.NorthInterfacesAnnotationKey]; exists {
@@ -505,7 +653,12 @@ func (ca *cloudCIDRAllocator) updateCIDRAllocation(nodeName string) error {
 			}
 		}
 
-		if err = utilnode.PatchNodeMultiNetwork(ca.client, node); err != nil {
+		if ca.usesNNCCapacity() {
+			err = utilnode.PatchNodeMultiNetworkAnnotations(ca.client, node)
+		} else {
+			err = utilnode.PatchNodeMultiNetwork(ca.client, node)
+		}
+		if err != nil {
 			nodeutil.RecordNodeStatusChange(ca.recorder, node, "CIDRAssignmentFailed")
 			klog.ErrorS(err, "Failed to update the node annotations and capacity for multi-networking", "nodeName", node.Name)
 			return err
@@ -645,6 +798,9 @@ func filterMultiNetworkAnnotations(annotations map[string]string) map[string]str
 	if val, ok := annotations[networkv1.NorthInterfacesAnnotationKey]; ok {
 		filtered[networkv1.NorthInterfacesAnnotationKey] = val
 	}
+	if len(filtered) == 0 {
+		return nil
+	}
 	return filtered
 }
 
@@ -655,22 +811,57 @@ func filterMultiNetworkCapacity(capacity v1.ResourceList) v1.ResourceList {
 	}
 	filtered := v1.ResourceList{}
 	for k, v := range capacity {
-		resourceName := k.String()
-		if strings.HasPrefix(resourceName, networkv1.NetworkResourceKeyPrefix) && strings.HasSuffix(resourceName, ".IP") {
+		if utilnode.IsMultiNetworkIPResource(k) {
 			filtered[k] = v.DeepCopy()
 		}
+	}
+	if len(filtered) == 0 {
+		return nil
 	}
 	return filtered
 }
 
 func nodeMultiNetworkChanged(oldNode *v1.Node, newNode *v1.Node) bool {
+	return nodeMultiNetworkChangedForAllocator(oldNode, newNode, false)
+}
+
+// nodeMultiNetworkChangedForAllocator reports whether Node updates require GCE
+// multi-network reconciliation on ca.queue. Under populateNodeNetworkConfig,
+// *.IP capacity changes are excluded because capacityQueue owns capacity and
+// otherwise its own patches would loop back into GCE instance fetches.
+func nodeMultiNetworkChangedForAllocator(oldNode, newNode *v1.Node, populateNodeNetworkConfig bool) bool {
 	if !reflect.DeepEqual(filterMultiNetworkAnnotations(oldNode.GetAnnotations()), filterMultiNetworkAnnotations(newNode.GetAnnotations())) {
 		return true
 	}
-	if !reflect.DeepEqual(filterMultiNetworkCapacity(oldNode.Status.Capacity), filterMultiNetworkCapacity(newNode.Status.Capacity)) {
+	if !populateNodeNetworkConfig && !reflect.DeepEqual(filterMultiNetworkCapacity(oldNode.Status.Capacity), filterMultiNetworkCapacity(newNode.Status.Capacity)) {
 		return true
 	}
 	return false
+}
+
+// nodeNeedsCapacitySync reports whether a Node update changed inputs consumed by
+// syncNodeIPCapacity: north-interfaces membership, node Pods capacity (used for
+// External IPAM networks), or drifted *.IP capacity values.
+func nodeNeedsCapacitySync(oldNode, newNode *v1.Node) bool {
+	if oldNode.GetAnnotations()[networkv1.NorthInterfacesAnnotationKey] != newNode.GetAnnotations()[networkv1.NorthInterfacesAnnotationKey] {
+		return true
+	}
+	if !oldNode.Status.Capacity.Pods().Equal(*newNode.Status.Capacity.Pods()) {
+		return true
+	}
+	return !reflect.DeepEqual(filterMultiNetworkCapacity(oldNode.Status.Capacity), filterMultiNetworkCapacity(newNode.Status.Capacity))
+}
+
+// networkSpecAffectsMultiNetwork reports whether mutable fields on Network.Spec
+// that drive interface matching or capacity (type, stackType, IPAM modes, DHCP,
+// or parametersRef) changed between oldNet and newNet.
+func networkSpecAffectsMultiNetwork(oldNet, newNet *networkv1.Network) bool {
+	return oldNet.Spec.Type != newNet.Spec.Type ||
+		oldNet.Spec.StackType != newNet.Spec.StackType ||
+		!reflect.DeepEqual(oldNet.Spec.IPAMMode, newNet.Spec.IPAMMode) ||
+		!reflect.DeepEqual(oldNet.Spec.IPAMMode6, newNet.Spec.IPAMMode6) ||
+		!reflect.DeepEqual(oldNet.Spec.ExternalDHCP4, newNet.Spec.ExternalDHCP4) ||
+		!reflect.DeepEqual(oldNet.Spec.ParametersRef, newNet.Spec.ParametersRef)
 }
 
 // isDefaultNetwork checks if the network name corresponds to the default network for this allocator.
