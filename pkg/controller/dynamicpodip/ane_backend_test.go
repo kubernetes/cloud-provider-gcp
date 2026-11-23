@@ -310,6 +310,7 @@ func TestANEControllerReconcileFlow(t *testing.T) {
 		clock.RealClock{},
 		nil,  // no multi-networking: nic0 is the default network
 		true, // ANEs imply the spec controller, so every node wants an NNC
+		nil,
 	)
 
 	specCtrl := NewSpecController(

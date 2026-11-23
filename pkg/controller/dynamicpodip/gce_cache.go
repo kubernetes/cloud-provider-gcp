@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	networkv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/network/v1"
 	computebeta "google.golang.org/api/compute/v0.beta"
 	"k8s.io/utils/clock"
 )
@@ -82,6 +83,29 @@ type networkInterface struct {
 	// provider's GetIPV6Address resolves it. GCE assigns each interface a /96
 	// of which this is the first address.
 	IPv6Address string
+	// NetworkIP is the interface's primary internal IPv4 address, if any.
+	NetworkIP string
+}
+
+// effectiveStackType derives the effective IP stack supported by the NIC from
+// its GCE fields: IPv4 is present when the interface has a primary IPv4 address
+// or any IPv4 alias ranges/ANEs; IPv6 is present when IPv6Address is non-empty.
+func (ni *networkInterface) effectiveStackType() (networkv1.StackType, bool) {
+	if ni == nil {
+		return "", false
+	}
+	hasIPv4 := ni.NetworkIP != "" || len(ni.AliasIPRanges) > 0 || len(ni.ANEs) > 0
+	hasIPv6 := ni.IPv6Address != ""
+	switch {
+	case hasIPv4 && hasIPv6:
+		return networkv1.DualStackType, true
+	case hasIPv4:
+		return networkv1.IPv4StackType, true
+	case hasIPv6:
+		return networkv1.IPv6StackType, true
+	default:
+		return "", false
+	}
 }
 
 // toNetworkInterfaces converts a slice of GCE API computebeta.NetworkInterface
@@ -101,6 +125,7 @@ func toNetworkInterfaces(gceIfaces []*computebeta.NetworkInterface) []*networkIn
 			Subnetwork:        iface.Subnetwork,
 			NetworkAttachment: iface.NetworkAttachment,
 			IPv6Address:       interfaceIPv6Address(iface),
+			NetworkIP:         iface.NetworkIP,
 		}
 		for _, r := range iface.AliasIpRanges {
 			if r != nil && r.IpCidrRange != "" {
@@ -149,6 +174,7 @@ func deepCopyInterfaces(ifaces []*networkInterface) []*networkInterface {
 			NetworkAttachment: ni.NetworkAttachment,
 			HasTransientANE:   ni.HasTransientANE,
 			IPv6Address:       ni.IPv6Address,
+			NetworkIP:         ni.NetworkIP,
 		}
 		if ni.AliasIPRanges != nil {
 			niCopy.AliasIPRanges = append([]aliasIPRange(nil), ni.AliasIPRanges...)

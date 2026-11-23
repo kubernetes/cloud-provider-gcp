@@ -256,7 +256,7 @@ func (c *NodeNetworkConfigSpecController) reconcile(ctx context.Context, nnc *nn
 	if changes.Empty() {
 		klog.V(4).Infof("No GCE changes required for node %q", nnc.Name)
 		c.statusTrigger.EnqueueNode(nnc.Name)
-		return c.pruneReleasableCIDRs(ctx, nnc, c.gceCIDRSet(ifaces))
+		return c.pruneReleasableCIDRs(ctx, nnc, c.gceCIDRSet(ifaces), ifaces)
 	}
 
 	// Set status condition to Updating before mutating GCE
@@ -329,7 +329,7 @@ func (c *NodeNetworkConfigSpecController) reconcile(ctx context.Context, nnc *nn
 
 	var pruneErr error
 	if mutatedAny {
-		pruneErr = c.pruneReleasableCIDRs(ctx, nnc, postMutation)
+		pruneErr = c.pruneReleasableCIDRs(ctx, nnc, postMutation, ifaces)
 	}
 
 	if len(netErrs) > 0 {
@@ -599,19 +599,29 @@ func (c *NodeNetworkConfigSpecController) calculateChanges(nnc *nncv1.NodeNetwor
 // not yet observed as released.
 //
 // presentInGCE must describe the instance *after* this pass's mutations.
-func (c *NodeNetworkConfigSpecController) pruneReleasableCIDRs(ctx context.Context, nnc *nncv1.NodeNetworkConfig, presentInGCE sets.String) error {
+func (c *NodeNetworkConfigSpecController) pruneReleasableCIDRs(ctx context.Context, nnc *nncv1.NodeNetworkConfig, presentInGCE sets.String, ifaces []*networkInterface) error {
 	// Decide what is stale from this reconcile's consistent view, and apply only
 	// that decision below. Re-deriving staleness from the live object inside the
 	// retry would judge entries the daemon added after our GCE snapshot was
 	// taken, and prune them on the basis of a read that predates them.
 	stale := sets.NewString()
 	for _, rel := range nnc.Spec.ReleasableCIDRs {
-		// presentInGCE omits ranges on Networks that are not Ready, because
-		// forEachAliasRange cannot attribute them. Absence there says nothing
-		// about GCE for such an entry, so leave it for the daemon to act on
-		// once the Network is Ready again; pruning it would leak the range.
-		if params, ok := c.networkResolver.LookupNetworkParams(rel.Network); ok && !params.Ready {
-			continue
+		// `presentInGCE` omits ranges on Networks that are not Ready, use
+		// external IPv4 IPAM, or do not match the stack of their interface,
+		// because `forEachAliasRange` cannot attribute them. Absence there
+		// says nothing about GCE for such an entry, so leave it until the
+		// Network is reconcilable again; pruning it would leak the range.
+		if params, ok := c.networkResolver.LookupNetworkParams(rel.Network); ok {
+			if !params.Ready || params.ExternalIPv4 {
+				continue
+			}
+			iface := findMatchingInterface(params, ifaces)
+			if iface == nil && networkv1.IsDefaultNetwork(rel.Network) {
+				iface = defaultInterface(ifaces)
+			}
+			if iface != nil && !interfaceMatchesNetworkStack(params, iface) {
+				continue
+			}
 		}
 		key := cidrKey(rel.Network, rel.CIDR)
 		if !presentInGCE.Has(key) {
