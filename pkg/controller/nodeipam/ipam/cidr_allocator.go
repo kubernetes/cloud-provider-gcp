@@ -34,6 +34,7 @@ import (
 	informers "k8s.io/client-go/informers/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	cloudprovider "k8s.io/cloud-provider"
+	"k8s.io/cloud-provider-gcp/pkg/controller/dynamicpodip"
 )
 
 // CIDRAllocatorType is the type of the allocator to use.
@@ -114,6 +115,11 @@ type CIDRAllocatorParams struct {
 	NodeCIDRMaskSizes []int
 	// DefaultNetworkName is the name of the default network for the tenant/cluster
 	DefaultNetworkName string
+	// PopulateNodeNetworkConfig indicates NNC-based IP capacity calculation is active.
+	PopulateNodeNetworkConfig bool
+	// PublishedCIDRStore provides in-process pod CIDRs for L3 networks from
+	// NodeNetworkConfigStatusController.
+	PublishedCIDRStore *dynamicpodip.PublishedPodCIDRStore
 }
 
 // New creates a new CIDR range allocator.

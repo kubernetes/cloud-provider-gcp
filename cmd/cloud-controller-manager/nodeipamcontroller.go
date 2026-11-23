@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	networkclientset "github.com/GoogleCloudPlatform/gke-networking-api/client/network/clientset/versioned"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	cloudprovider "k8s.io/cloud-provider"
 	nodeipamcontrolleroptions "k8s.io/cloud-provider-gcp/cmd/cloud-controller-manager/options"
+	"k8s.io/cloud-provider-gcp/pkg/controller/dynamicpodip"
 	nodeipamcontroller "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam"
 	nodeipamconfig "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/config"
 	"k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/ipam"
@@ -40,6 +42,7 @@ import (
 type nodeIPAMController struct {
 	nodeIPAMControllerConfiguration nodeipamconfig.NodeIPAMControllerConfiguration
 	nodeIPAMControllerOptions       nodeipamcontrolleroptions.NodeIPAMControllerOptions
+	publishedCIDRStore              *dynamicpodip.PublishedPodCIDRStore
 }
 
 func (nodeIpamController *nodeIPAMController) startNodeIpamControllerWrapper(initContext app.ControllerInitContext, completedConfig *cloudcontrollerconfig.CompletedConfig, cloud cloudprovider.Interface) app.InitFunc {
@@ -48,13 +51,33 @@ func (nodeIpamController *nodeIPAMController) startNodeIpamControllerWrapper(ini
 		klog.Fatal("NodeIPAM controller values are not properly set.")
 	}
 	nodeIpamController.nodeIPAMControllerOptions.ApplyTo(&nodeIpamController.nodeIPAMControllerConfiguration)
+	if populateNodeNetworkConfig || enableDynamicPodIPController {
+		nodeIpamController.nodeIPAMControllerConfiguration.PopulateNodeNetworkConfig = true
+	}
 
 	return func(ctx context.Context, controllerContext genericcontrollermanager.ControllerContext) (controller.Interface, bool, error) {
-		return startNodeIpamController(completedConfig, nodeIpamController.nodeIPAMControllerConfiguration, controllerContext, cloud)
+		if err := validateNodeIPAMDynamicPodIPConfig(completedConfig.ComponentConfig.Generic.Controllers, nodeIpamController.nodeIPAMControllerConfiguration); err != nil {
+			return nil, false, err
+		}
+		return startNodeIpamController(completedConfig, nodeIpamController.nodeIPAMControllerConfiguration, controllerContext, cloud, nodeIpamController.publishedCIDRStore)
 	}
 }
 
-func startNodeIpamController(ccmConfig *cloudcontrollerconfig.CompletedConfig, nodeIPAMConfig nodeipamconfig.NodeIPAMControllerConfiguration, ctx genericcontrollermanager.ControllerContext, cloud cloudprovider.Interface) (controller.Interface, bool, error) {
+// validateNodeIPAMDynamicPodIPConfig fails startup when multi-network NNC
+// population is enabled without dynamicpodip in the active controllers list,
+// because nodeipam relies on dynamicpodip to populate PublishedPodCIDRStore.
+func validateNodeIPAMDynamicPodIPConfig(controllers []string, nodeIPAMConfig nodeipamconfig.NodeIPAMControllerConfiguration) error {
+	if nodeIPAMConfig.EnableMultiNetworking && nodeIPAMConfig.PopulateNodeNetworkConfig {
+		disabledByDefault := app.ControllersDisabledByDefault.Clone()
+		disabledByDefault.Insert("dynamicpodip")
+		if !genericcontrollermanager.IsControllerEnabled("dynamicpodip", disabledByDefault, controllers) {
+			return fmt.Errorf("dynamicpodip controller must be enabled when --enable-multi-networking is set with --populate-node-network-config or --enable-dynamic-pod-ip-controller")
+		}
+	}
+	return nil
+}
+
+func startNodeIpamController(ccmConfig *cloudcontrollerconfig.CompletedConfig, nodeIPAMConfig nodeipamconfig.NodeIPAMControllerConfiguration, ctx genericcontrollermanager.ControllerContext, cloud cloudprovider.Interface, publishedCIDRStore *dynamicpodip.PublishedPodCIDRStore) (controller.Interface, bool, error) {
 	kubeConfig := ccmConfig.Complete().Kubeconfig
 	kubeConfig.ContentType = "application/json" // required to serialize Networks to json
 
@@ -90,6 +113,7 @@ func startNodeIpamController(ccmConfig *cloudcontrollerconfig.CompletedConfig, n
 		ipam.CIDRAllocatorType(ccmConfig.ComponentConfig.KubeCloudShared.CIDRAllocatorType),
 		ctx.ControllerManagerMetrics,
 		"",
+		publishedCIDRStore,
 	)
 
 	if err != nil {
