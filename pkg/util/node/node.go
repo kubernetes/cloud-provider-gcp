@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	networkv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/network/v1"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -223,8 +225,16 @@ func PatchNodeCIDRs(c clientset.Interface, node types.NodeName, cidrs []string) 
 	return nil
 }
 
-// PatchNodeMultiNetwork patches the Node's annotations and capacity for MN.
-func PatchNodeMultiNetwork(c clientset.Interface, node *v1.Node) error {
+// IsMultiNetworkIPResource reports whether name is a per-network extended IP
+// resource key managed for multi-networking (networking.gke.io.networks/<net>.IP).
+func IsMultiNetworkIPResource(name v1.ResourceName) bool {
+	s := name.String()
+	return strings.HasPrefix(s, networkv1.NetworkResourceKeyPrefix) && strings.HasSuffix(s, ".IP")
+}
+
+// PatchNodeMultiNetworkAnnotations patches only the Node's multi-network
+// annotations (north-interfaces and networks).
+func PatchNodeMultiNetworkAnnotations(c clientset.Interface, node *v1.Node) error {
 	annotation := make(map[string]string)
 	if val, ok := node.Annotations[networkv1.NorthInterfacesAnnotationKey]; ok {
 		annotation[networkv1.NorthInterfacesAnnotationKey] = val
@@ -232,21 +242,83 @@ func PatchNodeMultiNetwork(c clientset.Interface, node *v1.Node) error {
 	if val, ok := node.Annotations[networkv1.MultiNetworkAnnotationKey]; ok {
 		annotation[networkv1.MultiNetworkAnnotationKey] = val
 	}
+	if len(annotation) == 0 {
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Minute)
 	defer cancel()
 
-	if len(annotation) > 0 {
-		raw, err := json.Marshal(annotation)
-		if err != nil {
-			return fmt.Errorf("failed to build patch bytes for multi-networking: %w", err)
-		}
-
-		if _, err := c.CoreV1().Nodes().Patch(ctx, node.Name, types.StrategicMergePatchType, []byte(fmt.Sprintf(`{"metadata":{"annotations":%s}}`, raw)), metav1.PatchOptions{}); err != nil {
-			return fmt.Errorf("unable to apply patch for multi-network annotation: %v", err)
-		}
-		klog.V(4).Infof("Patched multi-network annotation of node %q to %s", node.Name, raw)
+	raw, err := json.Marshal(annotation)
+	if err != nil {
+		return fmt.Errorf("failed to build patch bytes for multi-networking: %w", err)
 	}
+	if _, err := c.CoreV1().Nodes().Patch(ctx, node.Name, types.StrategicMergePatchType, []byte(fmt.Sprintf(`{"metadata":{"annotations":%s}}`, raw)), metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("unable to apply patch for multi-network annotation: %v", err)
+	}
+	klog.V(4).Infof("Patched multi-network annotation of node %q to %s", node.Name, raw)
+	return nil
+}
+
+// PatchNodeMultiNetworkIPCapacity patches only the networking.gke.io.networks/*.IP
+// extended resource keys in node.status.capacity via StrategicMergePatch, leaving all
+// other capacity keys (e.g. cpu, memory, pods, device resources) untouched.
+func PatchNodeMultiNetworkIPCapacity(c clientset.Interface, nodeName string, oldCapacity, newCapacity v1.ResourceList) error {
+	capacityPatch := make(map[string]*resource.Quantity)
+	for k, oldQty := range oldCapacity {
+		if !IsMultiNetworkIPResource(k) {
+			continue
+		}
+		desiredQty, exists := newCapacity[k]
+		if !exists {
+			// nil serializes to JSON null, removing only this key in StrategicMergePatch.
+			capacityPatch[k.String()] = nil
+		} else if !oldQty.Equal(desiredQty) {
+			q := desiredQty.DeepCopy()
+			capacityPatch[k.String()] = &q
+		}
+	}
+	for k, desiredQty := range newCapacity {
+		if !IsMultiNetworkIPResource(k) {
+			continue
+		}
+		if _, exists := oldCapacity[k]; !exists {
+			q := desiredQty.DeepCopy()
+			capacityPatch[k.String()] = &q
+		}
+	}
+	if len(capacityPatch) == 0 {
+		return nil
+	}
+
+	patchBytes, err := json.Marshal(map[string]any{
+		"status": map[string]any{
+			"capacity": capacityPatch,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to build capacity patch bytes for multi-networking: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Minute)
+	defer cancel()
+
+	if _, err = c.CoreV1().Nodes().Patch(ctx, nodeName, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}, "status"); err != nil {
+		return fmt.Errorf("failed to patch IP capacity for node %q: %w", nodeName, err)
+	}
+	klog.V(4).Infof("Patched IP capacity of node %q to %s", nodeName, patchBytes)
+	return nil
+}
+
+// PatchNodeMultiNetwork patches the Node's annotations and capacity for MN.
+func PatchNodeMultiNetwork(c clientset.Interface, node *v1.Node) error {
+	if err := PatchNodeMultiNetworkAnnotations(c, node); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Minute)
+	defer cancel()
+
 	// Prepare patch bytes for the node update.
 	patchBytes, err := json.Marshal([]interface{}{
 		map[string]interface{}{

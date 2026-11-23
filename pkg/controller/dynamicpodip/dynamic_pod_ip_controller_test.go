@@ -222,6 +222,7 @@ func newTestFixtureWithOptions(t *testing.T, networkURL string, withResolver, nn
 		fakeClock,
 		networkResolver,
 		nncAlwaysWanted,
+		nil,
 	)
 
 	specCtrl = NewSpecController(
@@ -2943,10 +2944,16 @@ func TestStatusController_NodeUpdateFilter(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "network-status annotation ignored",
+			old:      ready,
+			new:      withAnnotations(ready, map[string]string{networkv1.NodeNetworkAnnotationKey: `[]`}),
+			expected: false,
+		},
+		{
 			name:     "multi-network IP capacity changes",
 			old:      withCapacity(ready, corev1.ResourceList{ipResource: resource.MustParse("8")}),
 			new:      withCapacity(ready, corev1.ResourceList{ipResource: resource.MustParse("16")}),
-			expected: true,
+			expected: false,
 		},
 		{
 			name:     "unrelated capacity changes",
@@ -4375,7 +4382,7 @@ func TestReconcile_DefaultNetworkCandidateRanges(t *testing.T) {
 				Name: testNodeName,
 				Zone: testZone,
 				NetworkInterfaces: []*compute.NetworkInterface{
-					{Name: "nic0", Network: testNetworkURL, Subnetwork: tc.nodeSubnet, AliasIpRanges: tc.existingRanges},
+					{Name: "nic0", Network: testNetworkURL, NetworkIP: "10.100.0.2", Subnetwork: tc.nodeSubnet, AliasIpRanges: tc.existingRanges},
 				},
 			}
 			if err := f.fakeGCE.Compute().Instances().Insert(ctx, instanceKey, instance); err != nil {
@@ -4459,8 +4466,8 @@ func TestReconcile_AdditionalNetworkRequiresTemplateRange(t *testing.T) {
 				Name: testNodeName,
 				Zone: testZone,
 				NetworkInterfaces: []*compute.NetworkInterface{
-					{Name: "nic0", Network: testNetworkURL, Subnetwork: "default"},
-					{Name: "nic1", Network: blueVPCURL, Subnetwork: blueSubnetURL, AliasIpRanges: tc.existing},
+					{Name: "nic0", Network: testNetworkURL, NetworkIP: "10.100.0.2", Subnetwork: "default"},
+					{Name: "nic1", Network: blueVPCURL, NetworkIP: "10.200.0.2", Subnetwork: blueSubnetURL, AliasIpRanges: tc.existing},
 				},
 			}
 			if err := f.fakeGCE.Compute().Instances().Insert(ctx, instanceKey, instance); err != nil {
@@ -4848,9 +4855,9 @@ func TestReconcile_MultiNIC_PSCNetworkAttachment(t *testing.T) {
 		Name: testNodeName,
 		Zone: testZone,
 		NetworkInterfaces: []*compute.NetworkInterface{
-			{Name: "nic0", Network: testNetworkURL, Subnetwork: "default"},
+			{Name: "nic0", Network: testNetworkURL, NetworkIP: "10.100.0.2", Subnetwork: "default"},
 			// PSC interface starts with 0 alias IP ranges, so `inUse` is empty.
-			{Name: "nic1", NetworkAttachment: pscAttURL},
+			{Name: "nic1", NetworkAttachment: pscAttURL, NetworkIP: "10.200.0.2"},
 		},
 	}
 	if err := f.fakeGCE.Compute().Instances().Insert(ctx, instanceKey, instance); err != nil {
@@ -4925,5 +4932,162 @@ func TestReconcile_MultiNIC_PSCNetworkAttachment(t *testing.T) {
 	}
 	if len(afterRelease.Status.PodCIDRs) != 1 || len(afterRelease.Spec.ReleasableCIDRs) != 0 {
 		t.Errorf("Expected 1 PSC CIDR remaining and ReleasableCIDRs pruned, got status=%+v releasable=%+v", afterRelease.Status.PodCIDRs, afterRelease.Spec.ReleasableCIDRs)
+	}
+}
+
+// TestReconcile_ExternalIPAMAndStackMismatchDoNotAllocateOrPrune verifies
+// spec/status consistency for Networks that use external IPv4 IPAM or fail
+// stack matching (`interfaceMatchesNetworkStack`): `SpecController` must reject
+// new allocations (rather than looping on `currentCapacity == 0`), while
+// `pruneReleasableCIDRs` must preserve pending releases whose ranges may still
+// exist on an attached GCE interface.
+func TestReconcile_ExternalIPAMAndStackMismatchDoNotAllocateOrPrune(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFixture(t)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	f.run(ctx, stopCh)
+
+	pscAttURL := fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/%s/regions/us-central1/networkAttachments/ext-psc-att", testProject)
+	blueVPCURL := fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/%s/global/networks/blue-vpc", testProject)
+	blueSubnetURL := fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/%s/regions/us-central1/subnetworks/blue-subnet", testProject)
+	greenVPCURL := fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/%s/global/networks/green-vpc", testProject)
+	greenSubnetURL := fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/%s/regions/us-central1/subnetworks/green-subnet", testProject)
+
+	for _, g := range []*networkv1.GKENetworkParamSet{
+		gnp("default", "default", "default", "pods-default"),
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "psc-ext-gnp"},
+			Spec: networkv1.GKENetworkParamSetSpec{
+				NetworkAttachment: fmt.Sprintf("projects/%s/regions/us-central1/networkAttachments/ext-psc-att", testProject),
+			},
+		},
+		gnp("blue-gnp", "blue-vpc", "blue-subnet", "blue-pods"),
+		gnp("green-gnp", "green-vpc", "green-subnet", "green-pods"),
+		gnp("detached-gnp", "detached-vpc", "detached-subnet", "detached-pods"),
+	} {
+		if _, err := f.networkClient.NetworkingV1().GKENetworkParamSets().Create(ctx, g, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// `default`: DualStack Network on IPv4-only nic0 (stack mismatch).
+	defaultNW := l3Network("default", "default")
+	defaultNW.Spec.StackType = networkv1.DualStackType
+	// `psc-ext`: External IPv4 IPAM on an attached PSC interface.
+	extMode := networkv1.ExternalMode
+	pscExtNW := readyL3Network("psc-ext", "psc-ext-gnp")
+	pscExtNW.Spec.IPAMMode = &extMode
+	// `blue-net`: IPv4 Network on a dual-stack nic1 (strict stack mismatch).
+	blueNW := readyL3Network("blue-net", "blue-gnp")
+	// `green-net`: healthy IPv4 Network whose mutation succeeds (triggering prune).
+	greenNW := readyL3Network("green-net", "green-gnp")
+	// `detached-net`: Ready IPv4 Network with no interface on the VM.
+	detachedNW := readyL3Network("detached-net", "detached-gnp")
+
+	for _, n := range []*networkv1.Network{defaultNW, pscExtNW, blueNW, greenNW, detachedNW} {
+		if _, err := f.networkClient.NetworkingV1().Networks().Create(ctx, n, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const defaultRelCIDR = "10.100.0.0/28"
+	const pscRelCIDR = "10.150.0.0/28"
+	const blueRelCIDR = "10.200.0.0/28"
+	const detachedRelCIDR = "10.250.0.0/28"
+
+	instanceKey := meta.ZonalKey(testNodeName, testZone)
+	instance := &compute.Instance{
+		Name: testNodeName,
+		Zone: testZone,
+		NetworkInterfaces: []*compute.NetworkInterface{
+			{
+				Name:          "nic0",
+				Network:       testNetworkURL,
+				NetworkIP:     "10.100.0.2",
+				Subnetwork:    "default",
+				AliasIpRanges: []*compute.AliasIpRange{{IpCidrRange: defaultRelCIDR}},
+			},
+			{
+				Name:              "nic1",
+				NetworkAttachment: pscAttURL,
+				NetworkIP:         "10.150.0.2",
+				AliasIpRanges:     []*compute.AliasIpRange{{IpCidrRange: pscRelCIDR}},
+			},
+			{
+				Name:          "nic2",
+				Network:       blueVPCURL,
+				Subnetwork:    blueSubnetURL,
+				NetworkIP:     "10.200.0.2",
+				Ipv6Address:   "fd20:1::2",
+				AliasIpRanges: []*compute.AliasIpRange{{IpCidrRange: blueRelCIDR, SubnetworkRangeName: "blue-pods"}},
+			},
+			{
+				Name:          "nic3",
+				Network:       greenVPCURL,
+				Subnetwork:    greenSubnetURL,
+				NetworkIP:     "10.210.0.2",
+				AliasIpRanges: []*compute.AliasIpRange{{IpCidrRange: "10.210.0.0/28", SubnetworkRangeName: "green-pods"}},
+			},
+		},
+	}
+	if err := f.fakeGCE.Compute().Instances().Insert(ctx, instanceKey, instance); err != nil {
+		t.Fatal(err)
+	}
+
+	nnc := &nncv1.NodeNetworkConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: testNodeName},
+		Spec: nncv1.NodeNetworkConfigSpec{
+			Allocations: []nncv1.Allocation{
+				// Existing ranges are ignored because of stack mismatch / ExternalIPv4,
+				// yet new allocations must still be rejected instead of looping.
+				{Network: "default", Pods: 16},
+				{Network: "psc-ext", Pods: 16},
+				{Network: "blue-net", Pods: 16},
+				// Healthy network mutation forces `mutatedAny == true` and runs pruning.
+				{Network: "green-net", Pods: 32},
+			},
+			ReleasableCIDRs: []nncv1.PodCIDR{
+				{Network: "default", CIDR: defaultRelCIDR},
+				{Network: "psc-ext", CIDR: pscRelCIDR},
+				{Network: "blue-net", CIDR: blueRelCIDR},
+				{Network: "detached-net", CIDR: detachedRelCIDR},
+			},
+		},
+	}
+	if _, err := f.nncClient.NetworkingV1().NodeNetworkConfigs().Create(ctx, nnc, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	f.informerFactory.WaitForCacheSync(stopCh)
+	f.waitForNetworkResolver(stopCh)
+
+	err := f.specCtrl.reconcile(ctx, nnc, testProviderID)
+	if err == nil || !strings.Contains(err.Error(), "default") || !strings.Contains(err.Error(), "psc-ext") || !strings.Contains(err.Error(), "blue-net") {
+		t.Fatalf("Expected aggregated error for default, psc-ext, and blue-net, got %v", err)
+	}
+
+	// Only green-net (nic3) may have been mutated; default/psc-ext/blue-net had zero GCE writes.
+	calls := f.gceCalls.snapshot()
+	if len(calls) != 1 || calls[0].ifaceName != "nic3" {
+		t.Fatalf("Expected only green-net mutation on nic3, got %+v", calls)
+	}
+
+	// `pruneReleasableCIDRs` must preserve the entries for attached mismatched/external
+	// networks (not yet removable via GCE) while still pruning `detached-net`.
+	updated, err := f.nncClient.NetworkingV1().NodeNetworkConfigs().Get(ctx, testNodeName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotReleasable []string
+	for _, rel := range updated.Spec.ReleasableCIDRs {
+		gotReleasable = append(gotReleasable, cidrKey(rel.Network, rel.CIDR))
+	}
+	wantReleasable := []string{
+		cidrKey("default", defaultRelCIDR),
+		cidrKey("psc-ext", pscRelCIDR),
+		cidrKey("blue-net", blueRelCIDR),
+	}
+	if !reflect.DeepEqual(gotReleasable, wantReleasable) {
+		t.Errorf("ReleasableCIDRs after prune = %v, want %v", gotReleasable, wantReleasable)
 	}
 }
