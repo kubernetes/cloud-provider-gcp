@@ -13,6 +13,7 @@ import (
 	networkinformer "github.com/GoogleCloudPlatform/gke-networking-api/client/network/informers/externalversions/network/v1"
 	nodetopologyclientset "github.com/GoogleCloudPlatform/gke-networking-api/client/nodetopology/clientset/versioned"
 	cloudprovider "k8s.io/cloud-provider"
+	"k8s.io/cloud-provider-gcp/pkg/controller/dynamicpodip"
 	nodeipamconfig "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/config"
 	"k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/ipam"
 	controllersmetrics "k8s.io/component-base/metrics/prometheus/controllers"
@@ -46,6 +47,7 @@ func StartNodeIpamController(
 	cidrAllocatorType ipam.CIDRAllocatorType,
 	controllerManagerMetrics *controllersmetrics.ControllerManagerMetrics,
 	defaultNetworkName string,
+	publishedCIDRStore *dynamicpodip.PublishedPodCIDRStore,
 ) (controller.Interface, bool, error) {
 	var serviceCIDR *net.IPNet
 	var secondaryServiceCIDR *net.IPNet
@@ -116,12 +118,14 @@ func StartNodeIpamController(
 		nodeTopologyClient,
 		nodeIPAMConfig.EnableMultiSubnetCluster,
 		nodeIPAMConfig.EnableMultiNetworking,
+		nodeIPAMConfig.PopulateNodeNetworkConfig,
 		clusterCIDRs,
 		serviceCIDR,
 		secondaryServiceCIDR,
 		nodeCIDRMaskSizes,
 		cidrAllocatorType,
 		defaultNetworkName,
+		publishedCIDRStore,
 	)
 	if err != nil {
 		return nil, false, err
