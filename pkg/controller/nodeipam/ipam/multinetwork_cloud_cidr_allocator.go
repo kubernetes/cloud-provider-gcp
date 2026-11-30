@@ -105,7 +105,7 @@ func (ca *cloudCIDRAllocator) performMultiNetworkCIDRAllocation(node *v1.Node, i
 
 			if network.Spec.Type == networkv1.DeviceNetworkType {
 				processedNetworks[network.Name] = struct{}{}
-				northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
+				northInterfaces = ca.appendNorthInterface(northInterfaces, node, network, inf)
 				if inf.NetworkIP != "" {
 					if _, ok := upStatusNetworks[network.Name]; ok {
 						additionalNodeNetworks = append(additionalNodeNetworks, networkv1.NodeNetwork{Name: network.Name, Scope: "host-local", Cidrs: []string{inf.NetworkIP + "/32"}})
@@ -143,7 +143,7 @@ func (ca *cloudCIDRAllocator) performMultiNetworkCIDRAllocation(node *v1.Node, i
 					defaultNwCIDRs = append(defaultNwCIDRs, ipRange.IpCidrRange)
 				}
 				if !ca.isDefaultNetwork(network.Name) {
-					northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
+					northInterfaces = ca.appendNorthInterface(northInterfaces, node, network, inf)
 					if _, ok := upStatusNetworks[network.Name]; ok {
 						additionalNodeNetworks = append(additionalNodeNetworks, networkv1.NodeNetwork{Name: network.Name, Scope: "host-local", Cidrs: []string{ipRange.IpCidrRange}})
 					} else {
@@ -166,13 +166,13 @@ func (ca *cloudCIDRAllocator) performMultiNetworkCIDRAllocation(node *v1.Node, i
 					if stack == networkv1.IPv6StackType || extV4 {
 						klog.V(2).InfoS("emitting north-interface without alias IPv4 range", "nodeName", node.Name, "networkName", network.Name, "stackType", stack, "externalIPv4", extV4)
 						processedNetworks[network.Name] = struct{}{}
-						northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
+						northInterfaces = ca.appendNorthInterface(northInterfaces, node, network, inf)
 					}
 				} else if len(podRangeNames) == 0 && inf.NetworkIP == "" {
 					if ipv6Addr := ca.cloud.InterfaceIPv6Address(inf); ipv6Addr != "" {
 						klog.V(2).InfoS("found an IPv6-only interface on network", "nodeName", node.Name, "networkName", network.Name, "ipv6Address", ipv6Addr)
 						processedNetworks[network.Name] = struct{}{}
-						northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
+						northInterfaces = ca.appendNorthInterface(northInterfaces, node, network, inf)
 					}
 				}
 			}
@@ -238,12 +238,32 @@ out:
 // an additional network's stack type follows its own subnet, so an IPv4
 // cluster can legitimately have an IPv6 or dual-stack NIC. The interface is
 // the sole authority on which addresses it has, as in nodeAddressesFromInstance.
-func (ca *cloudCIDRAllocator) northInterfaceFor(network *networkv1.Network, inf *compute.NetworkInterface) networkv1.NorthInterface {
+//
+// IPv6Address is gated on the node carrying the mn-ipv6 token in its
+// cloud.google.com/gke-dpv2-unified-cni label, preventing older node dataplane
+// components from seeing unexpected IPv6 addresses.
+func (ca *cloudCIDRAllocator) northInterfaceFor(node *v1.Node, network *networkv1.Network, inf *compute.NetworkInterface) networkv1.NorthInterface {
+	var ipv6Address string
+	if utilnode.HasDPv2UnifiedCNIToken(node, utilnode.DPv2UnifiedCNIMNIPv6Token) {
+		ipv6Address = ca.cloud.InterfaceIPv6Address(inf)
+	}
 	return networkv1.NorthInterface{
 		Network:     network.Name,
 		IpAddress:   inf.NetworkIP,
-		IPv6Address: ca.cloud.InterfaceIPv6Address(inf),
+		IPv6Address: ipv6Address,
 	}
+}
+
+// appendNorthInterface appends northInterfaceFor(node, network, inf) only when
+// the resulting entry carries at least one IP address. Without this guard, an
+// IPv6-only interface on a node without the mn-ipv6 token would emit an empty
+// NorthInterface entry.
+func (ca *cloudCIDRAllocator) appendNorthInterface(out []networkv1.NorthInterface, node *v1.Node, network *networkv1.Network, inf *compute.NetworkInterface) []networkv1.NorthInterface {
+	ni := ca.northInterfaceFor(node, network, inf)
+	if ni.IpAddress == "" && ni.IPv6Address == "" {
+		return out
+	}
+	return append(out, ni)
 }
 
 func (ca *cloudCIDRAllocator) updateAnnotations(node *v1.Node, northInterfaces networkv1.NorthInterfacesAnnotation, additionalNodeNetworks networkv1.MultiNetworkAnnotation) error {
@@ -424,6 +444,7 @@ func (ca *cloudCIDRAllocator) syncNodeIPCapacity(nodeName string) error {
 		return err
 	}
 	podsCap := node.Status.Capacity.Pods().Value()
+	supportsMNIPv6 := utilnode.HasDPv2UnifiedCNIToken(node, utilnode.DPv2UnifiedCNIMNIPv6Token)
 
 	desiredIPCapacity := make(v1.ResourceList)
 	for _, nw := range networks {
@@ -431,6 +452,13 @@ func (ca *cloudCIDRAllocator) syncNodeIPCapacity(nodeName string) error {
 			continue
 		}
 		if !meta.IsStatusConditionTrue(nw.Status.Conditions, string(networkv1.NetworkConditionStatusReady)) {
+			continue
+		}
+
+		stack := effectiveNetworkStackType(nw)
+		// Gate IPv6 and dual-stack .IP capacity on the node's mn-ipv6 token so
+		// unupgraded nodes cannot schedule pods expecting multi-network IPv6.
+		if !supportsMNIPv6 && (stack == networkv1.IPv6StackType || stack == networkv1.DualStackType) {
 			continue
 		}
 
@@ -448,7 +476,6 @@ func (ca *cloudCIDRAllocator) syncNodeIPCapacity(nodeName string) error {
 		}
 
 		extV4, extV6 := externalIPAMModes(nw)
-		stack := effectiveNetworkStackType(nw)
 		needsInternal := ((stack == networkv1.IPv4StackType || stack == networkv1.DualStackType) && !extV4) ||
 			((stack == networkv1.IPv6StackType || stack == networkv1.DualStackType) && !extV6)
 		if needsInternal && !synced {
