@@ -55,9 +55,23 @@ type PodIPBackend interface {
 // Mutate call began -- typically because the node daemon raised
 // spec.allocations while the backend was still creating the original batch.
 //
+// Each entry of the result is one more allocation for the backend to make,
+// in the same form as the additions passed to Mutate and returned by
+// CalculateAdditions: the size of the block to allocate, written as a prefix
+// length, not an address -- the cloud provider chooses the address. For the
+// ANE backend every entry is "/32", one endpoint carrying one Pod IP, so an
+// ask that grew by three IPs is reported as
+//
+//	[]string{"/32", "/32", "/32"}
+//
+// and the backend creates three more endpoints.
+//
 // Each call returns only the increment not previously returned; the
 // implementation tracks what it has already handed out. A nil, nil result
 // means there is no new demand.
+//
+// An implementation may keep unsynchronized state between calls, so a
+// backend must not call it from more than one goroutine at a time.
 type AdditionDemandFunc func(ctx context.Context) ([]string, error)
 
 // TopUpBackend is implemented by backends whose additions are independent

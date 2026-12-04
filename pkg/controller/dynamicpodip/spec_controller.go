@@ -455,12 +455,31 @@ func (c *NodeNetworkConfigSpecController) additionDemandFunc(snapshot *nncv1.Nod
 	capacity, err := capacityByNetwork(snapshot, ifaces)
 	if err != nil {
 		// calculateChanges already rejected this case; never top up.
+		klog.Warningf("Failed to compute capacity for node %q network %q, leaving any new demand to the next reconcile: %v", snapshot.Name, network, err)
 		return func(context.Context) ([]string, error) { return nil, nil }
 	}
 	baseline := desiredPodsByNetwork(snapshot)[network]
 	if cap := capacity[network]; cap > baseline {
 		baseline = cap
 	}
+
+	// The returned function carries two pieces of state from one call to
+	// the next. It is the only code that reads or writes them, and it is
+	// called from one goroutine at a time (see AdditionDemandFunc), so
+	// neither is synchronized.
+	//
+	// seenGeneration is the metadata.generation of the last
+	// NodeNetworkConfig the function evaluated, starting with the
+	// snapshot's. The API server bumps generation whenever the spec changes
+	// and never otherwise, so a call that finds it unchanged knows the ask
+	// is unchanged and returns no demand. It is only a shortcut: without it
+	// the same amounts would be handed out, because of handedOut.
+	//
+	// handedOut is the number of IPs the function has returned as demand so
+	// far, summed over all calls. It never decreases. Each call reports
+	// only the part of the live ask above baseline+handedOut, so no IP is
+	// requested twice even when the ask drops and rises again: with a
+	// baseline of 20, asks of 26, 24 and 30 yield 6, 0 and 4.
 	seenGeneration := snapshot.Generation
 	handedOut := 0
 

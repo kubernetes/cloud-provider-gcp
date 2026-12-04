@@ -262,14 +262,54 @@ func (b *aneBackend) createANEs(ctx context.Context, providerID, subnetURL strin
 	defer cancel()
 
 	results := make(chan error, defaultANEMutationConcurrency)
+
+	// Dispatcher state. All of it is read and written only by the goroutine
+	// running createANEs: launch and poll below are closures called
+	// synchronously from the loop at the bottom, and the workers started by
+	// launch never touch it -- each works on its own endpoint and reports
+	// on results. So it needs no locking, and although launch and poll
+	// update several of these in separate statements, nothing can observe
+	// them part-way through.
+	//
+	// Between calls to launch and poll, which is wherever the loop reads
+	// them, these hold:
+	//
+	//	launched + pending == initial + toppedUp
+	//	0 <= inFlight <= defaultANEMutationConcurrency
+	//	0 <= toppedUp <= maxANETopUpPerMutate
+	//
+	// A nil return happens only with pending == 0, inFlight == 0 and no
+	// error, i.e. after exactly initial+toppedUp endpoints were created.
 	var (
-		pending  = initial // decided, not yet launched
+		// pending is the number of endpoints decided on but not yet
+		// started: the initial batch plus everything absorbed by poll,
+		// minus what launch has started. Only poll raises it and only
+		// launch lowers it. It can remain positive when returning an error,
+		// because nothing is launched after a failure.
+		pending = initial
+		// inFlight is the number of workers started whose result has not
+		// yet been received, so launched-inFlight operations have finished.
+		// launch raises it and receiving from results lowers it. results is
+		// buffered to the concurrency limit, so a worker never blocks on
+		// reporting, and createANEs only returns at inFlight == 0, so no
+		// worker outlives the call.
 		inFlight int
-		launched int // also the next endpoint index
+		// launched is the number of workers started so far. It never
+		// decreases. It is also the index given to the next endpoint, which
+		// keeps the names generated within one call distinct.
+		launched int
+		// toppedUp is the number of additions absorbed from more so far. It
+		// never decreases and never exceeds maxANETopUpPerMutate.
 		toppedUp int
+		// firstErr is the first failure reported by a worker. Once it is
+		// set nothing more is launched or absorbed; the dispatcher waits
+		// for the workers still in flight and then returns it.
 		firstErr error
 	)
 
+	// launch starts a worker for the next pending endpoint. It runs on the
+	// dispatcher goroutine; only the body of its go statement runs
+	// concurrently, and that body does not touch the dispatcher state.
 	launch := func() {
 		endpoint := b.newANEEndpoint(providerID, subnetURL, candidateRanges, launched)
 		launched++
@@ -289,6 +329,9 @@ func (b *aneBackend) createANEs(ctx context.Context, providerID, subnetURL strin
 		}()
 	}
 
+	// poll asks more for new demand and adds it to pending, within the
+	// top-up cap and the reconcile deadline. Like launch, it runs on the
+	// dispatcher goroutine.
 	poll := func() {
 		if more == nil || firstErr != nil || ctx.Err() != nil || toppedUp >= maxANETopUpPerMutate {
 			return
@@ -302,10 +345,7 @@ func (b *aneBackend) createANEs(ctx context.Context, providerID, subnetURL strin
 			klog.Warningf("Failed to check for additional ANE demand on %q, leaving it to the next reconcile: %v", providerID, err)
 			return
 		}
-		n := len(extra)
-		if n > maxANETopUpPerMutate-toppedUp {
-			n = maxANETopUpPerMutate - toppedUp
-		}
+		n := min(len(extra), maxANETopUpPerMutate-toppedUp)
 		if n <= 0 {
 			return
 		}
