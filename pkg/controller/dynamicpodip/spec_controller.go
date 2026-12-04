@@ -346,14 +346,8 @@ func releasableCIDRSet(nnc *nncv1.NodeNetworkConfig) sets.String {
 }
 
 // capacityByNetwork returns, per network, the number of Pod IPs the instance
-// currently provides that count toward satisfying spec.allocations.
-//
-// A range the daemon has asked us to release must not count toward
-// satisfying demand. The daemon stops using it the moment it adds the entry
-// and reduces its own Allocations[].Pods ask by the same capacity, so
-// counting it here would make a scale-up that coincides with a release
-// under-allocate by exactly that much -- and nothing re-enqueues us
-// afterwards to correct it.
+// currently provides that count toward satisfying spec.allocations. Ranges
+// listed in spec.releasableCIDRs are not counted; the check below says why.
 func capacityByNetwork(nnc *nncv1.NodeNetworkConfig, ifaces []*networkInterface) (map[string]int, error) {
 	currentCapacity := make(map[string]int)
 	releasable := releasableCIDRSet(nnc)
@@ -363,6 +357,12 @@ func capacityByNetwork(nnc *nncv1.NodeNetworkConfig, ifaces []*networkInterface)
 		if capErr != nil {
 			return
 		}
+		// A range the daemon has asked us to release must not count toward
+		// satisfying demand. The daemon stops using it the moment it adds
+		// the entry and reduces its own Allocations[].Pods ask by the same
+		// capacity, so counting it here would make a scale-up that
+		// coincides with a release under-allocate by exactly that much --
+		// and nothing re-enqueues us afterwards to correct it.
 		if releasable.Has(cidrKey(netName, cidr)) {
 			return
 		}
