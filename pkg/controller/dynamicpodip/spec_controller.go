@@ -43,7 +43,15 @@ import (
 const (
 	// DefaultSpecControllerWorkers is the default number of worker goroutines
 	// for the spec controller.
-	DefaultSpecControllerWorkers = 4
+	//
+	// A worker is held for the whole duration of a node's mutation, which for
+	// the ANE backend is at least one GCE operation (~5-12s) and often more.
+	// With 4 workers a cluster-wide burst was processed at roughly 4 nodes
+	// per operation round trip, so at 100 nodes the last node's reconcile
+	// would start minutes after its spec changed. Mutations for different
+	// nodes are independent; the GCE API quota, not worker count, should be
+	// what bounds throughput.
+	DefaultSpecControllerWorkers = 32
 
 	specControllerName = "node-network-config-spec-controller"
 )
@@ -293,7 +301,12 @@ func (c *NodeNetworkConfigSpecController) reconcile(ctx context.Context, nnc *nn
 		klog.Infof("Applying GCE mutations for node %q, network %q (URL=%q): additions=%v, removals=%v, range=%q, candidateRanges=%v",
 			nnc.Name, network, networkURL, netChanges.additions, netChanges.removals, sel.Range, sel.Candidates)
 
-		err = c.backend.Mutate(ctx, providerID, networkURL, netChanges.additions, netChanges.removals, sel)
+		if tb, ok := c.backend.(TopUpBackend); ok && len(netChanges.additions) > 0 {
+			err = tb.MutateWithTopUp(ctx, providerID, networkURL, netChanges.additions, netChanges.removals, sel,
+				c.additionDemandFunc(nnc, network, ifaces))
+		} else {
+			err = c.backend.Mutate(ctx, providerID, networkURL, netChanges.additions, netChanges.removals, sel)
+		}
 		// Invalidate the cached GCE observation for this node whenever a
 		// mutation is attempted so that subsequent spec reconciles or
 		// workqueue retries do not reuse pre-mutation state within the
@@ -510,10 +523,11 @@ func releasableCIDRSet(nnc *nncv1.NodeNetworkConfig) sets.String {
 	return releasable
 }
 
-func (c *NodeNetworkConfigSpecController) calculateChanges(nnc *nncv1.NodeNetworkConfig, ifaces []*networkInterface) (nodeNetworkChanges, error) {
-	changes := make(nodeNetworkChanges)
+// capacityByNetwork returns, per network, the number of Pod IPs the instance
+// currently provides that count toward satisfying spec.allocations. Ranges
+// listed in spec.releasableCIDRs are not counted; the check below says why.
+func (c *NodeNetworkConfigSpecController) capacityByNetwork(nnc *nncv1.NodeNetworkConfig, ifaces []*networkInterface) (map[string]int, error) {
 	currentCapacity := make(map[string]int)
-	activeCIDRs := c.gceCIDRSet(ifaces)
 	releasable := releasableCIDRSet(nnc)
 
 	var capErr error
@@ -539,6 +553,26 @@ func (c *NodeNetworkConfigSpecController) calculateChanges(nnc *nncv1.NodeNetwor
 	})
 	if capErr != nil {
 		return nil, capErr
+	}
+	return currentCapacity, nil
+}
+
+// desiredPodsByNetwork sums spec.allocations[].pods per network.
+func desiredPodsByNetwork(nnc *nncv1.NodeNetworkConfig) map[string]int {
+	desired := make(map[string]int, len(nnc.Spec.Allocations))
+	for _, alloc := range nnc.Spec.Allocations {
+		desired[alloc.Network] += int(alloc.Pods)
+	}
+	return desired
+}
+
+func (c *NodeNetworkConfigSpecController) calculateChanges(nnc *nncv1.NodeNetworkConfig, ifaces []*networkInterface) (nodeNetworkChanges, error) {
+	changes := make(nodeNetworkChanges)
+	activeCIDRs := c.gceCIDRSet(ifaces)
+
+	currentCapacity, err := c.capacityByNetwork(nnc, ifaces)
+	if err != nil {
+		return nil, err
 	}
 
 	// Additions
@@ -578,6 +612,75 @@ func (c *NodeNetworkConfigSpecController) calculateChanges(nnc *nncv1.NodeNetwor
 	}
 
 	return changes, nil
+}
+
+// additionDemandFunc returns an AdditionDemandFunc for one network of one
+// reconcile. It is consulted by a TopUpBackend while the mutation computed
+// from snapshot is in flight, and reports how much the daemon has raised its
+// ask for network since then, as backend additions.
+//
+// The baseline is max(snapshot ask, capacity): the mutation already covers
+// everything up to the snapshot ask, and anything below capacity needs no
+// additions. Each call hands out only the increment beyond what previous
+// calls returned, so the backend can simply create whatever it receives.
+//
+// The live object comes from the informer cache. That is deliberate: this is
+// called at up to 2 Hz for the duration of a mutation, and the daemon's bumps
+// reach the cache within milliseconds. A cache miss or a lagging cache just
+// means the demand is picked up by the next reconcile, which is the
+// pre-top-up behaviour, so errors are reported but never fatal.
+func (c *NodeNetworkConfigSpecController) additionDemandFunc(snapshot *nncv1.NodeNetworkConfig, network string, ifaces []*networkInterface) AdditionDemandFunc {
+	capacity, err := c.capacityByNetwork(snapshot, ifaces)
+	if err != nil {
+		// calculateChanges already rejected this case; never top up.
+		klog.Warningf("Failed to compute capacity for node %q network %q, leaving any new demand to the next reconcile: %v", snapshot.Name, network, err)
+		return func(context.Context) ([]string, error) { return nil, nil }
+	}
+	baseline := desiredPodsByNetwork(snapshot)[network]
+	if cap := capacity[network]; cap > baseline {
+		baseline = cap
+	}
+
+	// The returned function carries two pieces of state from one call to
+	// the next. It is the only code that reads or writes them, and it is
+	// called from one goroutine at a time (see AdditionDemandFunc), so
+	// neither is synchronized.
+	//
+	// seenGeneration is the metadata.generation of the last
+	// NodeNetworkConfig the function evaluated, starting with the
+	// snapshot's. The API server bumps generation whenever the spec changes
+	// and never otherwise, so a call that finds it unchanged knows the ask
+	// is unchanged and returns no demand. It is only a shortcut: without it
+	// the same amounts would be handed out, because of handedOut.
+	//
+	// handedOut is the number of IPs the function has returned as demand so
+	// far, summed over all calls. It never decreases. Each call reports
+	// only the part of the live ask above baseline+handedOut, so no IP is
+	// requested twice even when the ask drops and rises again: with a
+	// baseline of 20, asks of 26, 24 and 30 yield 6, 0 and 4.
+	seenGeneration := snapshot.Generation
+	handedOut := 0
+
+	return func(ctx context.Context) ([]string, error) {
+		live, err := c.nncLister.Get(snapshot.Name)
+		if err != nil {
+			return nil, err
+		}
+		if live.Generation == seenGeneration {
+			return nil, nil
+		}
+		seenGeneration = live.Generation
+
+		need := desiredPodsByNetwork(live)[network] - baseline - handedOut
+		if need <= 0 {
+			return nil, nil
+		}
+		handedOut += need
+		additions := c.backend.CalculateAdditions(network, need, ifaces)
+		klog.V(2).Infof("Node %q network %q raised its ask by %d IP(s) (generation %d) during mutation; topping up with %v",
+			snapshot.Name, network, need, live.Generation, additions)
+		return additions, nil
+	}
 }
 
 // pruneReleasableCIDRs removes entries from Spec.ReleasableCIDRs whose range is
