@@ -30,7 +30,7 @@ cloud.google.com/go/compute/metadata
 ## explicit; go 1.16
 github.com/Azure/go-ansiterm
 github.com/Azure/go-ansiterm/winterm
-# github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.2
+# github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.13
 ## explicit; go 1.26.0
 github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/providerconfig/v1
 github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/filteredinformer
