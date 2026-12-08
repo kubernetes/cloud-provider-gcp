@@ -8,8 +8,8 @@ cloud.google.com/go/compute/metadata v0.10.0 h1:pyKMUQSwchgkIBBJGdILqQbs/BNJXqwS
 cloud.google.com/go/compute/metadata v0.10.0/go.mod h1:rGFHRrIif570kSibjFTMbt6/4/tzgJWFGI/HVol4GIk=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c h1:udKWzYgxTojEKWjV8V+WSxDXJ4NFATAsZjh8iIbsQIg=
 github.com/Azure/go-ansiterm v0.0.0-20250102033503-faa5f7b0171c/go.mod h1:xomTg63KZ2rFqZQzSB4Vz2SUXa1BpHTVz9L5PTmPC4E=
-github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.2 h1:45in3OaCx+DPOd5GhZNyGxAqfGMTh+QsRcEje9FHEQg=
-github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.2/go.mod h1:5LMqDKn/lEyLICHH79hP/tiWcxg6ulH3gxjVvm0KBrc=
+github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.13 h1:0Yi6G+5m4ITBiga2gtrDBCvf7brF1bHpzdqqvTIFhZk=
+github.com/GoogleCloudPlatform/gke-enterprise-mt v1.37.13/go.mod h1:P9U5Y7TG3FdH1+ZKllIjswLJaXFbpcR4R6XqGqpCRGM=
 github.com/GoogleCloudPlatform/gke-networking-api v0.2.11 h1:U9n3hHMyWvGHO+wiEUxoLHQlqUxU0oARuCHoDZTDxUQ=
 github.com/GoogleCloudPlatform/gke-networking-api v0.2.11/go.mod h1:jC8/IazDeY3D4zTcEsZK6WiwbmqSTYjGNTZqXucxVVU=
 github.com/GoogleCloudPlatform/k8s-cloud-provider v1.35.1-0.20261020180100-7d497f3cc90c h1:5h29G9EG//mV6eO/iuFpsRPoEaVE0CtU0XvgmA7So8M=
