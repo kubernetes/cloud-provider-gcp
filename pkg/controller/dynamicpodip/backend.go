@@ -85,6 +85,46 @@ type PodIPBackend interface {
 	CalculateAdditions(network string, neededIPs int, currentIfaces []*networkInterface) []string
 }
 
+// AdditionDemandFunc reports additions that have become necessary since a
+// Mutate call began -- typically because the node daemon raised
+// spec.allocations while the backend was still creating the original batch.
+//
+// Each entry of the result is one more allocation for the backend to make,
+// in the same form as the additions passed to Mutate and returned by
+// CalculateAdditions: the size of the block to allocate, written as a prefix
+// length, not an address -- the cloud provider chooses the address. For the
+// ANE backend every entry is "/32", one endpoint carrying one Pod IP, so an
+// ask that grew by three IPs is reported as
+//
+//	[]string{"/32", "/32", "/32"}
+//
+// and the backend creates three more endpoints.
+//
+// Each call returns only the increment not previously returned; the
+// implementation tracks what it has already handed out. A nil, nil result
+// means there is no new demand.
+//
+// An implementation may keep unsynchronized state between calls, so a
+// backend must not call it from more than one goroutine at a time.
+type AdditionDemandFunc func(ctx context.Context) ([]string, error)
+
+// TopUpBackend is implemented by backends whose additions are independent
+// units of work (one cloud operation each) and can therefore absorb new
+// demand into an in-flight batch instead of leaving it to a follow-up
+// reconcile.
+//
+// Without this, a spec bump that lands during a mutation waits for the whole
+// batch to finish and for the status to be republished, then pays a full
+// extra round of cloud operation latency on its own. With it, the extra
+// additions start as soon as a concurrency slot frees up.
+type TopUpBackend interface {
+	PodIPBackend
+	// MutateWithTopUp behaves like Mutate, additionally consulting more
+	// while additions are in flight and creating whatever it returns. more
+	// may be nil, in which case it is equivalent to Mutate.
+	MutateWithTopUp(ctx context.Context, providerID, networkURL string, additions []string, removals []string, sel rangeSelection, more AdditionDemandFunc) error
+}
+
 // newPodIPBackend constructs the PodIPBackend corresponding to
 // opts.PodIPBackend. Future modes (such as a hybrid switchover mode) can be
 // added here by composing NewAliasRangesBackend and NewANEBackend.
