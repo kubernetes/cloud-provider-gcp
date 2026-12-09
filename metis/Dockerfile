@@ -4,8 +4,6 @@ FROM --platform=${BUILDPLATFORM} golang:1.27.4 AS builder
 RUN apt-get update && apt-get install -y \
     gcc-aarch64-linux-gnu \
     gcc-x86-64-linux-gnu \
-    sqlite3 \
-    libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # golang envs
@@ -45,7 +43,7 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
 # Always verify any base image upgrades by running `make test-glibc-floor`.
 #
 # See metis/Makefile for the full historical context and version baseline.
-FROM gcr.io/distroless/cc-debian13
+FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261201.00_p0@sha256:90406447314e466d5a87cd93ffe3230e12ea454b6d2d05220a088caf89f69ffb
 WORKDIR /
 COPY --from=builder /app/metis /bin/metis
 ENTRYPOINT ["/bin/metis"]
