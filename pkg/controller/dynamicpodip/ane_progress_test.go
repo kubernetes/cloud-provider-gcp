@@ -168,7 +168,7 @@ func TestANEBackendMutateWithTopUp_ReportsProgressWhileOthersAreInFlight(t *test
 	reported := make(chan struct{}, 16)
 	done := make(chan error, 1)
 	go func() {
-		done <- backend.MutateWithTopUp(context.Background(), testProviderID, testNetworkURL, []string{"/32", "/32"}, nil, nil, nil,
+		done <- backend.MutateWithTopUp(context.Background(), testProviderID, testNetworkURL, []string{"/32", "/32"}, nil, rangeSelection{}, nil,
 			func() { reported <- struct{}{} })
 	}()
 
@@ -199,7 +199,7 @@ func TestANEBackendMutateWithTopUp_DoesNotReportASingleCreation(t *testing.T) {
 	// The callback runs on the goroutine that drives the mutation, which
 	// here is this one, so a plain counter is enough.
 	calls := 0
-	err := backend.MutateWithTopUp(context.Background(), testProviderID, testNetworkURL, []string{"/32"}, nil, nil, nil, func() { calls++ })
+	err := backend.MutateWithTopUp(context.Background(), testProviderID, testNetworkURL, []string{"/32"}, nil, rangeSelection{}, nil, func() { calls++ })
 	if err != nil {
 		t.Fatalf("MutateWithTopUp: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestANEBackendMutateWithTopUp_ReportsWhatCompletedBeforeATopUp(t *testing.T
 	// in flight, and with that the first endpoint is one worth reporting.
 	more, _ := scriptedDemand(2)
 	calls := 0
-	err := backend.MutateWithTopUp(context.Background(), testProviderID, testNetworkURL, []string{"/32"}, nil, nil, more, func() { calls++ })
+	err := backend.MutateWithTopUp(context.Background(), testProviderID, testNetworkURL, []string{"/32"}, nil, rangeSelection{}, more, func() { calls++ })
 	if err != nil {
 		t.Fatalf("MutateWithTopUp: %v", err)
 	}
@@ -251,9 +251,9 @@ func TestSpecControllerPublishesANEsWhileBatchIsInFlight(t *testing.T) {
 		return backend.GetNetworkInterfaces(ctx, providerID)
 	}, 10*time.Second, clock.RealClock{})
 
-	statusCtrl := NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, cloud.Cloud, gceCache, clock.RealClock{})
+	statusCtrl := NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, cloud.Cloud, gceCache, clock.RealClock{}, nil, true, nil)
 	triggered := make(triggerRecorder, 16)
-	specCtrl := NewSpecController(kubeClient, nncClient, nncInformer, nodeInformer, cloud.Cloud, gceCache, triggered, nil, backend)
+	specCtrl := NewSpecController(kubeClient, nncClient, nncInformer, nodeInformer, cloud.Cloud, gceCache, triggered, nil, backend, nil)
 
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNodeName}, Spec: corev1.NodeSpec{ProviderID: testProviderID}}
 	if _, err := kubeClient.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
@@ -390,7 +390,7 @@ func newANEStatusHarness(t *testing.T) *aneStatusHarness {
 		fakeGCE:    fakeGCE,
 		nncClient:  nncClient,
 		nncStore:   nncInformer.Informer().GetStore(),
-		statusCtrl: NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, fakeGCE, gceCache, clock.RealClock{}),
+		statusCtrl: NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, fakeGCE, gceCache, clock.RealClock{}, nil, true, nil),
 	}
 }
 

@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	gce "k8s.io/cloud-provider-gcp/providers/gce"
 	"k8s.io/klog/v2"
+	netutils "k8s.io/utils/net"
 )
 
 const (
@@ -69,7 +70,6 @@ const (
 	// endpoints can be created; anything beyond it is left to the next
 	// reconcile, which is exactly the pre-top-up behaviour.
 	maxANETopUpPerMutate = 256
-
 	// aneProgressInterval is the minimum time between two ProgressFunc
 	// calls made while one batch of endpoints is being created.
 	//
@@ -140,43 +140,64 @@ func (b *aneBackend) GetNetworkInterfaces(ctx context.Context, providerID string
 		if endpoint == nil || endpoint.Status == nil {
 			continue
 		}
+		// Attribute the endpoint to the interface in its subnetwork. The API
+		// requires subnetwork on every AliasNetworkEndpoint, so one without
+		// it, or in a subnetwork no interface is in, is not something this
+		// node can account for.
+		var targetIface *networkInterface
+		for _, iface := range ifaces {
+			if iface != nil && endpoint.Subnetwork != "" && gce.EqualResourceURLs(iface.Subnetwork, endpoint.Subnetwork) {
+				targetIface = iface
+				break
+			}
+		}
 		if endpoint.Status.State != gce.ANEStateActive {
 			// Skip endpoints in transient states (CREATING,
 			// DELETING) and mark the interface so the spec and
-			// status controllers requeue until they settle.
+			// status controllers requeue until they settle. If the
+			// endpoint cannot be placed, flag the primary interface so
+			// the deferral still happens.
 			notActive[endpoint.Status.State]++
-			ifaces[0].HasTransientANE = true
+			if targetIface == nil {
+				targetIface = ifaces[0]
+			}
+			targetIface.HasTransientANE = true
+			continue
+		}
+		if endpoint.Subnetwork == "" {
+			// Required by the API; its absence on an ACTIVE endpoint means
+			// the response was scrubbed. Fail fast rather than lose track of
+			// an allocated IP, as for the alias checks below.
+			return nil, fmt.Errorf("active ANE %q on %q has no subnetwork (potential silent scrubbing or API version mismatch)", endpoint.Name, providerID)
+		}
+		if targetIface == nil {
+			klog.Warningf("Skipping ANE %q on %q: subnetwork %q does not match any network interface on instance", endpoint.Name, providerID, endpoint.Subnetwork)
 			continue
 		}
 		alias, ok := endpoint.Aliases[DefaultANEAliasNameIPv4]
 		if !ok {
+			// An endpoint carrying only an IPv6 alias is not one this
+			// controller creates or understands (GCE does not support IPv6
+			// ANEs today); leave it alone rather than fail the node.
+			if hasOnlyIPv6Aliases(endpoint.Aliases) {
+				klog.Warningf("Ignoring ANE %q on %q: IPv6 AliasNetworkEndpoints are not supported", endpoint.Name, providerID)
+				continue
+			}
 			return nil, fmt.Errorf("active ANE %q on %q has no alias %q (potential silent scrubbing or API version mismatch)", endpoint.Name, providerID, DefaultANEAliasNameIPv4)
 		}
 		if alias.EffectiveIpAddress == "" {
 			return nil, fmt.Errorf("active ANE %q on %q has empty IP address (potential silent scrubbing or API version mismatch)", endpoint.Name, providerID)
 		}
+		if alias.IpVersion == gce.ANEIPVersionIPv6 || netutils.IsIPv6String(alias.EffectiveIpAddress) {
+			klog.Warningf("Ignoring ANE %q on %q: alias %q is IPv6 (%s), which is not supported", endpoint.Name, providerID, DefaultANEAliasNameIPv4, alias.EffectiveIpAddress)
+			continue
+		}
 
-		cidr := alias.EffectiveIpAddress + "/32"
-		targetIface := ifaces[0]
-		if endpoint.Subnetwork != "" {
-			var matched *networkInterface
-			for _, iface := range ifaces {
-				if iface != nil && gce.EqualResourceURLs(iface.Subnetwork, endpoint.Subnetwork) {
-					matched = iface
-					break
-				}
-			}
-			if matched == nil {
-				klog.Warningf("Skipping ANE %q on %q: subnetwork %q does not match any network interface on instance", endpoint.Name, providerID, endpoint.Subnetwork)
-				continue
-			}
-			targetIface = matched
-		}
-		targetIface.ANECIDRs = append(targetIface.ANECIDRs, cidr)
-		if targetIface.ANENames == nil {
-			targetIface.ANENames = make(map[string]string)
-		}
-		targetIface.ANENames[cidr] = endpoint.Name
+		targetIface.ANEs = append(targetIface.ANEs, aliasNetworkEndpoint{
+			Name:                endpoint.Name,
+			IPCIDRRange:         alias.EffectiveIpAddress + "/32",
+			SubnetworkRangeName: alias.EffectiveSubnetworkRangeName,
+		})
 	}
 
 	if len(notActive) > 0 {
@@ -189,12 +210,28 @@ func (b *aneBackend) GetNetworkInterfaces(ctx context.Context, providerID string
 	return ifaces, nil
 }
 
-func (b *aneBackend) Mutate(ctx context.Context, providerID, networkURL string, additions []string, removals []string, candidateRanges []string) error {
-	return b.MutateWithTopUp(ctx, providerID, networkURL, additions, removals, candidateRanges, nil, nil)
+// hasOnlyIPv6Aliases reports whether every alias on an endpoint is IPv6, by
+// declared version or by address family. Such endpoints are ignored: GCE does
+// not support IPv6 AliasNetworkEndpoints and this controller never creates
+// them.
+func hasOnlyIPv6Aliases(aliases map[string]computepreview.AliasNetworkEndpointAlias) bool {
+	if len(aliases) == 0 {
+		return false
+	}
+	for _, a := range aliases {
+		if a.IpVersion != gce.ANEIPVersionIPv6 && !netutils.IsIPv6String(a.EffectiveIpAddress) && !netutils.IsIPv6String(a.IpAddress) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *aneBackend) Mutate(ctx context.Context, providerID, networkURL string, additions []string, removals []string, sel rangeSelection) error {
+	return b.MutateWithTopUp(ctx, providerID, networkURL, additions, removals, sel, nil, nil)
 }
 
 // MutateWithTopUp implements TopUpBackend.
-func (b *aneBackend) MutateWithTopUp(ctx context.Context, providerID, networkURL string, additions []string, removals []string, candidateRanges []string, more AdditionDemandFunc, onProgress ProgressFunc) error {
+func (b *aneBackend) MutateWithTopUp(ctx context.Context, providerID, networkURL string, additions []string, removals []string, sel rangeSelection, more AdditionDemandFunc, onProgress ProgressFunc) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -257,7 +294,8 @@ func (b *aneBackend) MutateWithTopUp(ctx context.Context, providerID, networkURL
 		if err != nil {
 			return err
 		}
-		return b.createANEs(ctx, providerID, subnetURL, candidateRanges, len(additions), more, onProgress)
+		// The ANE API only takes a list; a pinned range is a one-element list.
+		return b.createANEs(ctx, providerID, subnetURL, sel.names(), len(additions), more, onProgress)
 	}
 
 	return nil
@@ -306,15 +344,54 @@ func (b *aneBackend) createANEs(ctx context.Context, providerID, subnetURL strin
 	defer cancel()
 
 	results := make(chan error, defaultANEMutationConcurrency)
+	// Dispatcher state. All of it is read and written only by the goroutine
+	// running createANEs: launch and poll below are closures called
+	// synchronously from the loop at the bottom, and the workers started by
+	// launch never touch it -- each works on its own endpoint and reports
+	// on results. So it needs no locking, and although launch and poll
+	// update several of these in separate statements, nothing can observe
+	// them part-way through.
+	//
+	// Between calls to launch and poll, which is wherever the loop reads
+	// them, these hold:
+	//
+	//	launched + pending == initial + toppedUp
+	//	0 <= inFlight <= defaultANEMutationConcurrency
+	//	0 <= toppedUp <= maxANETopUpPerMutate
+	//
+	// A nil return happens only with pending == 0, inFlight == 0 and no
+	// error, i.e. after exactly initial+toppedUp endpoints were created.
 	var (
-		pending  = initial // decided, not yet launched
+		// pending is the number of endpoints decided on but not yet
+		// started: the initial batch plus everything absorbed by poll,
+		// minus what launch has started. Only poll raises it and only
+		// launch lowers it. It can remain positive when returning an error,
+		// because nothing is launched after a failure.
+		pending = initial
+		// inFlight is the number of workers started whose result has not
+		// yet been received, so launched-inFlight operations have finished.
+		// launch raises it and receiving from results lowers it. results is
+		// buffered to the concurrency limit, so a worker never blocks on
+		// reporting, and createANEs only returns at inFlight == 0, so no
+		// worker outlives the call.
 		inFlight int
-		launched int // also the next endpoint index
+		// launched is the number of workers started so far. It never
+		// decreases. It is also the index given to the next endpoint, which
+		// keeps the names generated within one call distinct.
+		launched int
+		// toppedUp is the number of additions absorbed from more so far. It
+		// never decreases and never exceeds maxANETopUpPerMutate.
 		toppedUp int
+		// firstErr is the first failure reported by a worker. Once it is
+		// set nothing more is launched or absorbed; the dispatcher waits
+		// for the workers still in flight and then returns it.
 		firstErr error
 	)
 	progress := progressDebouncer{notify: onProgress, interval: aneProgressInterval}
 
+	// launch starts a worker for the next pending endpoint. It runs on the
+	// dispatcher goroutine; only the body of its go statement runs
+	// concurrently, and that body does not touch the dispatcher state.
 	launch := func() {
 		endpoint := b.newANEEndpoint(providerID, subnetURL, candidateRanges, launched)
 		launched++
@@ -334,6 +411,9 @@ func (b *aneBackend) createANEs(ctx context.Context, providerID, subnetURL strin
 		}()
 	}
 
+	// poll asks more for new demand and adds it to pending, within the
+	// top-up cap and the reconcile deadline. Like launch, it runs on the
+	// dispatcher goroutine.
 	poll := func() {
 		if more == nil || firstErr != nil || ctx.Err() != nil || toppedUp >= maxANETopUpPerMutate {
 			return
@@ -347,10 +427,7 @@ func (b *aneBackend) createANEs(ctx context.Context, providerID, subnetURL strin
 			klog.Warningf("Failed to check for additional ANE demand on %q, leaving it to the next reconcile: %v", providerID, err)
 			return
 		}
-		n := len(extra)
-		if n > maxANETopUpPerMutate-toppedUp {
-			n = maxANETopUpPerMutate - toppedUp
-		}
+		n := min(len(extra), maxANETopUpPerMutate-toppedUp)
 		if n <= 0 {
 			return
 		}
@@ -441,17 +518,21 @@ func (d *progressDebouncer) flush(now time.Time) int {
 	d.notify()
 	return n
 }
-
 func (b *aneBackend) resolveSubnetworkURL(ctx context.Context, providerID, networkURL string) (string, error) {
 	gceIfaces, err := b.gceCloud.GetInstanceNetworkInterfaces(ctx, providerID)
 	if err != nil {
 		return "", err
 	}
+	// networkURL is what resolveGCENetworkURL produced for the Kubernetes
+	// network: the interface's VPC network URL, or its network attachment
+	// URL for PSC interfaces, so match on either.
 	for _, iface := range gceIfaces {
-		if iface != nil && (networkURL == "" || gce.EqualResourceURLs(iface.Network, networkURL)) {
-			if iface.Subnetwork != "" {
-				return iface.Subnetwork, nil
-			}
+		if iface == nil || iface.Subnetwork == "" {
+			continue
+		}
+		if networkURL == "" || gce.EqualResourceURLs(iface.Network, networkURL) ||
+			(iface.NetworkAttachment != "" && gce.EqualResourceURLs(iface.NetworkAttachment, networkURL)) {
+			return iface.Subnetwork, nil
 		}
 	}
 	return "", fmt.Errorf("no subnetwork found on instance %q for network %q", providerID, networkURL)

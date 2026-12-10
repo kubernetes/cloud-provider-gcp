@@ -37,6 +37,40 @@ const (
 	BackendTypeANE BackendType = "ane"
 )
 
+// rangeSelection says which subnet secondary range(s) GCE may allocate a new
+// Pod CIDR from on an interface. At most one field is set; the zero value
+// leaves the choice to GCE.
+//
+// The two forms are not interchangeable, because they encode different user
+// intent:
+//
+//   - Range pins the allocation to one named range
+//     (AliasIpRange.subnetworkRangeName). This is what additional networks
+//     use. A node pool's --additional-pod-network names exactly one
+//     pod-ipv4-range for the network, Cluster Server puts that range on the
+//     interface in the instance template, and the CCM must allocate from the
+//     same range and no other. (Letting the user omit the range, and so opt
+//     into several, would be a new node pool API; today its omission is
+//     rejected.)
+//   - Candidates lets GCE choose among several
+//     (AliasIpRange.candidateSubnetworkRangeNames). This is what the default
+//     network uses under Adaptive Cluster IPAM, where the cluster-level
+//     additionalPodRangesConfig is the user's statement that any of those
+//     ranges may be used, and Cluster Server itself provisions the template
+//     with candidates rather than a single range.
+type rangeSelection struct {
+	Range      string
+	Candidates []string
+}
+
+// names returns the selection as a list, for APIs that only take a list.
+func (s rangeSelection) names() []string {
+	if s.Range != "" {
+		return []string{s.Range}
+	}
+	return s.Candidates
+}
+
 // PodIPBackend abstracts the cloud IP allocation operations (such as GCE Alias
 // IP ranges, Alias Network Endpoints, or a hybrid combination of both).
 type PodIPBackend interface {
@@ -44,8 +78,8 @@ type PodIPBackend interface {
 	// Pod CIDRs.
 	GetNetworkInterfaces(ctx context.Context, providerID string) ([]*networkInterface, error)
 	// Mutate applies additions and removals of Pod IPs on the cloud
-	// provider.
-	Mutate(ctx context.Context, providerID, networkURL string, additions []string, removals []string, candidateRanges []string) error
+	// provider. New allocations are drawn from the ranges in sel.
+	Mutate(ctx context.Context, providerID, networkURL string, additions []string, removals []string, sel rangeSelection) error
 	// CalculateAdditions determines the CIDR allocations needed to satisfy
 	// the demand for neededIPs given the current interface allocations.
 	CalculateAdditions(network string, neededIPs int, currentIfaces []*networkInterface) []string
@@ -55,9 +89,23 @@ type PodIPBackend interface {
 // Mutate call began -- typically because the node daemon raised
 // spec.allocations while the backend was still creating the original batch.
 //
+// Each entry of the result is one more allocation for the backend to make,
+// in the same form as the additions passed to Mutate and returned by
+// CalculateAdditions: the size of the block to allocate, written as a prefix
+// length, not an address -- the cloud provider chooses the address. For the
+// ANE backend every entry is "/32", one endpoint carrying one Pod IP, so an
+// ask that grew by three IPs is reported as
+//
+//	[]string{"/32", "/32", "/32"}
+//
+// and the backend creates three more endpoints.
+//
 // Each call returns only the increment not previously returned; the
 // implementation tracks what it has already handed out. A nil, nil result
 // means there is no new demand.
+//
+// An implementation may keep unsynchronized state between calls, so a
+// backend must not call it from more than one goroutine at a time.
 type AdditionDemandFunc func(ctx context.Context) ([]string, error)
 
 // ProgressFunc is called by a TopUpBackend while a mutation is in flight,
@@ -90,7 +138,7 @@ type TopUpBackend interface {
 	// while additions are in flight and creating whatever it returns, and
 	// calling onProgress as additions complete while others are still in
 	// flight. Either may be nil; with both nil it is equivalent to Mutate.
-	MutateWithTopUp(ctx context.Context, providerID, networkURL string, additions []string, removals []string, candidateRanges []string, more AdditionDemandFunc, onProgress ProgressFunc) error
+	MutateWithTopUp(ctx context.Context, providerID, networkURL string, additions []string, removals []string, sel rangeSelection, more AdditionDemandFunc, onProgress ProgressFunc) error
 }
 
 // newPodIPBackend constructs the PodIPBackend corresponding to

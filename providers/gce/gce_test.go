@@ -21,9 +21,11 @@ package gce
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -799,4 +801,43 @@ func TestSharedResourceLocksScoping(t *testing.T) {
 	// Now release the locks
 	unlockHC()
 	unlockIG()
+}
+
+func TestGCEUserAgent(t *testing.T) {
+	defaultUA := fmt.Sprintf("Kubernetes/1.37.0 (%s %s)", runtime.GOOS, runtime.GOARCH)
+	testCases := []struct {
+		name             string
+		componentVersion string
+		want             string
+	}{
+		{
+			name:             "unset",
+			componentVersion: "",
+			want:             defaultUA,
+		},
+		{
+			name:             "whitespace only",
+			componentVersion: "   ",
+			want:             defaultUA,
+		},
+		{
+			name:             "component version set",
+			componentVersion: "37.0.22",
+			want:             "Kubernetes/1.37.0 (gke-cloud-controller-manager/37.0.22)",
+		},
+		{
+			name:             "component version trimmed",
+			componentVersion: " 37.0.22 ",
+			want:             "Kubernetes/1.37.0 (gke-cloud-controller-manager/37.0.22)",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(componentVersionEnv, tc.componentVersion)
+			if got := gceUserAgent("1.37.0"); got != tc.want {
+				t.Errorf("gceUserAgent() = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
