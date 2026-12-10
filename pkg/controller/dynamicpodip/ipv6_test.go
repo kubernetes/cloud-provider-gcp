@@ -186,21 +186,31 @@ func TestStatusController_PublishesIPv6PodRange(t *testing.T) {
 		name      string
 		stackType networkv1.StackType
 		ready     bool
+		nic1IPv4  bool
 		nic1IPv6  string
 		want      []string
 	}{
-		{name: "dual-stack Network", stackType: networkv1.DualStackType, ready: true, nic1IPv6: testNIC1IPv6, want: withIPv6},
-		{name: "IPv6-only Network", stackType: networkv1.IPv6StackType, ready: true, nic1IPv6: testNIC1IPv6, want: withIPv6},
-		// A dual-stack subnet can host a Network that is deliberately IPv4-only.
-		{name: "IPv4 Network on an interface with IPv6", stackType: networkv1.IPv4StackType, ready: true, nic1IPv6: testNIC1IPv6, want: ipv4Only},
-		{name: "unset StackType means IPv4", stackType: "", ready: true, nic1IPv6: testNIC1IPv6, want: ipv4Only},
-		{name: "dual-stack Network but no IPv6 on the interface", stackType: networkv1.DualStackType, ready: true, nic1IPv6: "", want: ipv4Only},
+		{name: "dual-stack Network on dual-stack interface", stackType: networkv1.DualStackType, ready: true, nic1IPv4: true, nic1IPv6: testNIC1IPv6, want: withIPv6},
+		{name: "IPv6-only Network on IPv6-only interface", stackType: networkv1.IPv6StackType, ready: true, nic1IPv4: false, nic1IPv6: testNIC1IPv6, want: []string{cidrKey("default", testDefaultPod), cidrKey(testNetworkB, testNIC1IPv6Pods)}},
+		{name: "IPv4 Network on IPv4-only interface", stackType: networkv1.IPv4StackType, ready: true, nic1IPv4: true, nic1IPv6: "", want: ipv4Only},
+		// Strict stack equality: single-stack Networks do not match a dual-stack interface and vice versa.
+		{name: "IPv6-only Network on dual-stack interface", stackType: networkv1.IPv6StackType, ready: true, nic1IPv4: true, nic1IPv6: testNIC1IPv6, want: nil},
+		{name: "IPv4 Network on an interface with IPv6", stackType: networkv1.IPv4StackType, ready: true, nic1IPv4: true, nic1IPv6: testNIC1IPv6, want: nil},
+		{name: "unset StackType means IPv4", stackType: "", ready: true, nic1IPv4: true, nic1IPv6: testNIC1IPv6, want: nil},
+		{name: "dual-stack Network but no IPv6 on the interface", stackType: networkv1.DualStackType, ready: true, nic1IPv4: true, nic1IPv6: "", want: nil},
 		// Rollback: Ready=False withholds the Network's IPv4 and IPv6 ranges alike.
-		{name: "dual-stack Network not Ready", stackType: networkv1.DualStackType, ready: false, nic1IPv6: testNIC1IPv6, want: nil},
+		{name: "dual-stack Network not Ready", stackType: networkv1.DualStackType, ready: false, nic1IPv4: true, nic1IPv6: testNIC1IPv6, want: nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := ipv6Fixture(ctx, t, tc.stackType, tc.ready, "", tc.nic1IPv6)
+			if !tc.nic1IPv4 {
+				inst, err := f.fakeGCE.Compute().Instances().Get(ctx, meta.ZonalKey(testNodeName, testZone))
+				if err != nil {
+					t.Fatalf("Failed to get fake GCE instance: %v", err)
+				}
+				inst.NetworkInterfaces[1].AliasIpRanges = nil
+			}
 			if tc.want == nil {
 				// Nothing to publish and no Ready additional Network: the
 				// status controller creates nothing. Pre-create a foreign NNC
@@ -278,7 +288,7 @@ func TestStatusController_IPv6SharedInterface(t *testing.T) {
 
 	f.networkResolver.UpsertGNP(gnp("net-c-gnp", testVPCB, testSubnetB, "pods-c"))
 	nwC := readyL3Network("net-c", "net-c-gnp")
-	nwC.Spec.StackType = networkv1.IPv6StackType
+	nwC.Spec.StackType = networkv1.DualStackType
 	f.networkResolver.UpsertNetwork(nwC)
 
 	if err := f.statusCtrl.syncNode(testNodeName); err != nil {
@@ -304,7 +314,7 @@ func TestStatusController_IPv6SharedInterface(t *testing.T) {
 // transition time preserved.
 func TestStatusController_IPv6FollowsStackTypeChange(t *testing.T) {
 	ctx := context.Background()
-	f := ipv6Fixture(ctx, t, networkv1.IPv4StackType, true, "", testNIC1IPv6)
+	f := ipv6Fixture(ctx, t, networkv1.IPv4StackType, true, "", "")
 
 	if err := f.statusCtrl.syncNode(testNodeName); err != nil {
 		t.Fatalf("syncNode failed: %v", err)
@@ -315,6 +325,11 @@ func TestStatusController_IPv6FollowsStackTypeChange(t *testing.T) {
 	}
 	v4Transition := podCIDRReadySince(before)[cidrKey(testNetworkB, testPodCIDRB)]
 
+	inst, err := f.fakeGCE.Compute().Instances().Get(ctx, meta.ZonalKey(testNodeName, testZone))
+	if err != nil {
+		t.Fatalf("Failed to get fake GCE instance: %v", err)
+	}
+	inst.NetworkInterfaces[1].Ipv6Address = testNIC1IPv6
 	nw := readyL3Network(testNetworkB, testGNPB)
 	nw.Spec.StackType = networkv1.DualStackType
 	f.networkResolver.UpsertNetwork(nw)
@@ -337,6 +352,7 @@ func TestStatusController_IPv6FollowsStackTypeChange(t *testing.T) {
 	}
 
 	// Flipping back removes it again.
+	inst.NetworkInterfaces[1].Ipv6Address = ""
 	nw.Spec.StackType = networkv1.IPv4StackType
 	f.networkResolver.UpsertNetwork(nw)
 	if err := f.statusCtrl.syncNode(testNodeName); err != nil {

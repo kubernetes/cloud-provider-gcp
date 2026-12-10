@@ -251,7 +251,7 @@ func TestSpecControllerPublishesANEsWhileBatchIsInFlight(t *testing.T) {
 		return backend.GetNetworkInterfaces(ctx, providerID)
 	}, 10*time.Second, clock.RealClock{})
 
-	statusCtrl := NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, cloud.Cloud, gceCache, clock.RealClock{}, nil, true)
+	statusCtrl := NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, cloud.Cloud, gceCache, clock.RealClock{}, nil, true, nil)
 	triggered := make(triggerRecorder, 16)
 	specCtrl := NewSpecController(kubeClient, nncClient, nncInformer, nodeInformer, cloud.Cloud, gceCache, triggered, nil, backend, nil)
 
@@ -326,6 +326,13 @@ func TestSpecControllerPublishesANEsWhileBatchIsInFlight(t *testing.T) {
 	if ready := readyCondition(midBatch); ready.Status != metav1.ConditionFalse || ready.Reason != nncReasonUpdating {
 		t.Fatalf("expected the node to stay Ready=False/%s while the batch is in flight, got %s/%s", nncReasonUpdating, ready.Status, ready.Reason)
 	}
+	byNet, synced := statusCtrl.PublishedCIDRs().Get(testNodeName)
+	if !synced {
+		t.Fatalf("expected PublishedCIDRs to be synced mid-batch")
+	}
+	if got := byNet["default"]; len(got) != 1 || got[0] != first.CIDR {
+		t.Fatalf("expected PublishedCIDRs[\"default\"] = [%s] mid-batch, got %v", first.CIDR, got)
+	}
 
 	// The second endpoint completes, which ends the batch.
 	cloud.release <- struct{}{}
@@ -390,7 +397,7 @@ func newANEStatusHarness(t *testing.T) *aneStatusHarness {
 		fakeGCE:    fakeGCE,
 		nncClient:  nncClient,
 		nncStore:   nncInformer.Informer().GetStore(),
-		statusCtrl: NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, fakeGCE, gceCache, clock.RealClock{}, nil, true),
+		statusCtrl: NewStatusController(kubeClient, nncClient, nncInformer.Lister(), nodeInformer, fakeGCE, gceCache, clock.RealClock{}, nil, true, nil),
 	}
 }
 
