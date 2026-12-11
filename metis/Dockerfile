@@ -43,7 +43,7 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
 # Always verify any base image upgrades by running `make test-glibc-floor`.
 #
 # See metis/Makefile for the full historical context and version baseline.
-FROM gke.gcr.io/gke-distroless/libc:gke_distroless_20261201.00_p0@sha256:90406447314e466d5a87cd93ffe3230e12ea454b6d2d05220a088caf89f69ffb
+FROM gcr.io/distroless/base-nossl-debian13:latest@sha256:aab9cf53da97798026be648b5437aedac7ea65ef03cdc43b2a5f362e07f4f603
 WORKDIR /
 COPY --from=builder /app/metis /bin/metis
 ENTRYPOINT ["/bin/metis"]
