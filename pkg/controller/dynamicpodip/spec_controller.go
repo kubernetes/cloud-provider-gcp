@@ -540,6 +540,12 @@ func (c *NodeNetworkConfigSpecController) capacityByNetwork(nnc *nncv1.NodeNetwo
 		if capErr != nil {
 			return
 		}
+		// A range the daemon has asked us to release must not count toward
+		// satisfying demand. The daemon stops using it the moment it adds
+		// the entry and reduces its own Allocations[].Pods ask by the same
+		// capacity, so counting it here would make a scale-up that
+		// coincides with a release under-allocate by exactly that much --
+		// and nothing re-enqueues us afterwards to correct it.
 		if releasable.Has(cidrKey(netName, cidr)) {
 			return
 		}

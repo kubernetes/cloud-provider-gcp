@@ -52,7 +52,10 @@ import (
 )
 
 const (
-	workqueueBaseDelay = 5 * time.Millisecond
+	// workqueueBaseDelay starts retries at 1s rather than client-go's 5ms
+	// default so a node waiting on GCE (e.g. a transient ANE) does not burn
+	// ~8 uncached GCE reads in the first ~1.3s before backoff reaches 1s.
+	workqueueBaseDelay = 1 * time.Second
 	workqueueMaxDelay  = 1000 * time.Second
 	workqueueQPS       = 10
 	workqueueBurst     = 100
@@ -260,6 +263,11 @@ func processNextNodeWorkItem(
 		return true
 	}
 
+	// TODO: Use distinct retry strategies per error class instead of sharing
+	// one exponential backoff across all failures (e.g., fixed/capped AddAfter
+	// for transientANEError so slow ANEs neither burst GCE nor back off to
+	// 1000s, while keeping exponential backoff for GCE/K8s API errors and
+	// nodeNotReadyError).
 	switch err.(type) {
 	case *nodeNotReadyError, *transientANEError:
 		klog.V(4).Infof("%s: deferring sync for %q: %v", name, key, err)

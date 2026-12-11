@@ -509,7 +509,7 @@ func (d *progressDebouncer) completed() {
 // and the previous call was at least interval before now. It returns how
 // many completions the call covered, or 0 if it made none.
 func (d *progressDebouncer) flush(now time.Time) int {
-	if d.notify == nil || d.unreported == 0 || now.Sub(d.lastReport) < d.interval {
+	if d.notify == nil || d.unreported == 0 || (!d.lastReport.IsZero() && now.Sub(d.lastReport) < d.interval) {
 		return 0
 	}
 	n := d.unreported
@@ -518,6 +518,7 @@ func (d *progressDebouncer) flush(now time.Time) int {
 	d.notify()
 	return n
 }
+
 func (b *aneBackend) resolveSubnetworkURL(ctx context.Context, providerID, networkURL string) (string, error) {
 	gceIfaces, err := b.gceCloud.GetInstanceNetworkInterfaces(ctx, providerID)
 	if err != nil {

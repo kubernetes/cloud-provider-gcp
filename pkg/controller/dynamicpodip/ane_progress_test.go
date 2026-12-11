@@ -326,6 +326,13 @@ func TestSpecControllerPublishesANEsWhileBatchIsInFlight(t *testing.T) {
 	if ready := readyCondition(midBatch); ready.Status != metav1.ConditionFalse || ready.Reason != nncReasonUpdating {
 		t.Fatalf("expected the node to stay Ready=False/%s while the batch is in flight, got %s/%s", nncReasonUpdating, ready.Status, ready.Reason)
 	}
+	byNet, synced := statusCtrl.PublishedCIDRs().Get(testNodeName)
+	if !synced {
+		t.Fatalf("expected PublishedCIDRs to be synced mid-batch")
+	}
+	if got := byNet["default"]; len(got) != 1 || got[0] != first.CIDR {
+		t.Fatalf("expected PublishedCIDRs[\"default\"] = [%s] mid-batch, got %v", first.CIDR, got)
+	}
 
 	// The second endpoint completes, which ends the batch.
 	cloud.release <- struct{}{}
