@@ -222,13 +222,68 @@ func TestStartNodeIpamController(t *testing.T) {
 			client := k8sfake.NewSimpleClientset()
 			tc.ccmConfig.SharedInformers = informers.NewSharedInformerFactory(client, 0)
 
-			_, _, err := startNodeIpamController(tc.ccmConfig.Complete(), tc.nodeIPAMConfig, ctx, &fakeCloudProvider{})
+			_, _, err := startNodeIpamController(tc.ccmConfig.Complete(), tc.nodeIPAMConfig, ctx, &fakeCloudProvider{}, nil)
 
 			if err == nil && tc.wantErr {
 				t.Fatalf("startNodeIpamController succeeded, want error")
 			}
 			if err != nil && !tc.wantErr {
 				t.Fatalf("startNodeIpamController(): %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateNodeIPAMDynamicPodIPConfig(t *testing.T) {
+	testCases := []struct {
+		desc           string
+		controllers    []string
+		nodeIPAMConfig nodeipamconfig.NodeIPAMControllerConfiguration
+		wantErr        bool
+	}{
+		{
+			desc:        "disabled multi-networking allows omitted dynamicpodip",
+			controllers: []string{"*"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     false,
+				PopulateNodeNetworkConfig: true,
+			},
+			wantErr: false,
+		},
+		{
+			desc:        "enabled multi-networking with populate flag off allows disabled dynamicpodip",
+			controllers: []string{"*"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     true,
+				PopulateNodeNetworkConfig: false,
+			},
+			wantErr: false,
+		},
+		{
+			desc:        "enabled multi-networking with populate flag fails without dynamicpodip",
+			controllers: []string{"*"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     true,
+				PopulateNodeNetworkConfig: true,
+			},
+			wantErr: true,
+		},
+		{
+			desc:        "enabled multi-networking with populate flag succeeds when dynamicpodip is enabled",
+			controllers: []string{"*", "dynamicpodip"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     true,
+				PopulateNodeNetworkConfig: true,
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			err := validateNodeIPAMDynamicPodIPConfig(tc.controllers, tc.nodeIPAMConfig)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateNodeIPAMDynamicPodIPConfig() err = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
 	}

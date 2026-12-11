@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	cloudprovider "k8s.io/cloud-provider"
+	"k8s.io/cloud-provider-gcp/pkg/controller/dynamicpodip"
 	"k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/ipam"
 	controllersmetrics "k8s.io/component-base/metrics/prometheus/controllers"
 )
@@ -86,12 +87,14 @@ func NewNodeIpamController(
 	nodeTopologyClient nodetopologyclientset.Interface,
 	enableMultiSubnetCluster bool,
 	enableMultiNetworking bool,
+	populateNodeNetworkConfig bool,
 	clusterCIDRs []*net.IPNet,
 	serviceCIDR *net.IPNet,
 	secondaryServiceCIDR *net.IPNet,
 	nodeCIDRMaskSizes []int,
 	allocatorType ipam.CIDRAllocatorType,
-	defaultNetworkName string) (*Controller, error) {
+	defaultNetworkName string,
+	publishedCIDRStore *dynamicpodip.PublishedPodCIDRStore) (*Controller, error) {
 
 	if kubeClient == nil {
 		klog.Fatalf("kubeClient is nil when starting Controller")
@@ -137,11 +140,15 @@ func NewNodeIpamController(
 		var err error
 
 		allocatorParams := ipam.CIDRAllocatorParams{
-			ClusterCIDRs:         clusterCIDRs,
-			ServiceCIDR:          ic.serviceCIDR,
-			SecondaryServiceCIDR: ic.secondaryServiceCIDR,
-			NodeCIDRMaskSizes:    nodeCIDRMaskSizes,
-			DefaultNetworkName:   defaultNetworkName,
+			ClusterCIDRs:              clusterCIDRs,
+			ServiceCIDR:               ic.serviceCIDR,
+			SecondaryServiceCIDR:      ic.secondaryServiceCIDR,
+			NodeCIDRMaskSizes:         nodeCIDRMaskSizes,
+			DefaultNetworkName:        defaultNetworkName,
+			PopulateNodeNetworkConfig: populateNodeNetworkConfig,
+		}
+		if populateNodeNetworkConfig {
+			allocatorParams.PublishedCIDRStore = publishedCIDRStore
 		}
 
 		ic.cidrAllocator, err = ipam.New(kubeClient, cloud, nodeInformer, nwInformer, gnpInformer, nodeTopologyClient, enableMultiSubnetCluster, enableMultiNetworking, ic.allocatorType, allocatorParams)

@@ -8,6 +8,7 @@ import (
 	networkv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/network/v1"
 	compute "google.golang.org/api/compute/v1"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
@@ -77,6 +78,9 @@ func (ca *cloudCIDRAllocator) performMultiNetworkCIDRAllocation(node *v1.Node, i
 				// skip networks that are already matched with an interface
 				continue
 			}
+			if network.Spec.ParametersRef == nil {
+				continue
+			}
 
 			klog.V(4).InfoS("allotting pod CIDRs", "nodeName", node.Name, "networkName", network.Name, "networkInterface", inf.Name)
 			gnp, err := ca.gnpLister.Get(network.Spec.ParametersRef.Name)
@@ -94,15 +98,20 @@ func (ca *cloudCIDRAllocator) performMultiNetworkCIDRAllocation(node *v1.Node, i
 			if !match {
 				continue
 			}
+			if ca.populateNodeNetworkConfig && !ca.isDefaultNetwork(network.Name) && !ca.interfaceMatchesNetworkStack(network, inf) {
+				continue
+			}
 			klog.V(2).InfoS("interface matched, proceeding to find a pod range", "nodeName", node.Name, "networkInterface", inf.Name)
 
 			if network.Spec.Type == networkv1.DeviceNetworkType {
 				processedNetworks[network.Name] = struct{}{}
 				northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
-				if _, ok := upStatusNetworks[network.Name]; ok {
-					additionalNodeNetworks = append(additionalNodeNetworks, networkv1.NodeNetwork{Name: network.Name, Scope: "host-local", Cidrs: []string{inf.NetworkIP + "/32"}})
-				} else {
-					klog.V(2).Infof("skipping network %s on node %s in networking.gke.io/networks annotation due to missing network-status", network.Name, node.Name)
+				if inf.NetworkIP != "" {
+					if _, ok := upStatusNetworks[network.Name]; ok {
+						additionalNodeNetworks = append(additionalNodeNetworks, networkv1.NodeNetwork{Name: network.Name, Scope: "host-local", Cidrs: []string{inf.NetworkIP + "/32"}})
+					} else {
+						klog.V(2).Infof("skipping network %s on node %s in networking.gke.io/networks annotation due to missing network-status", network.Name, node.Name)
+					}
 				}
 				continue
 			}
@@ -150,11 +159,21 @@ func (ca *cloudCIDRAllocator) performMultiNetworkCIDRAllocation(node *v1.Node, i
 			// on this network. The network's Pod range is intentionally not
 			// published in the networks annotation: for IPv6 multi-networking
 			// that is owned by the NodeNetworkConfig status controller.
-			if _, ok := processedNetworks[network.Name]; !ok && !ca.isDefaultNetwork(network.Name) && len(podRangeNames) == 0 && inf.NetworkIP == "" {
-				if ipv6Addr := ca.cloud.InterfaceIPv6Address(inf); ipv6Addr != "" {
-					klog.V(2).InfoS("found an IPv6-only interface on network", "nodeName", node.Name, "networkName", network.Name, "ipv6Address", ipv6Addr)
-					processedNetworks[network.Name] = struct{}{}
-					northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
+			if _, ok := processedNetworks[network.Name]; !ok && !ca.isDefaultNetwork(network.Name) {
+				if ca.populateNodeNetworkConfig {
+					extV4, _ := externalIPAMModes(network)
+					stack := effectiveNetworkStackType(network)
+					if stack == networkv1.IPv6StackType || extV4 {
+						klog.V(2).InfoS("emitting north-interface without alias IPv4 range", "nodeName", node.Name, "networkName", network.Name, "stackType", stack, "externalIPv4", extV4)
+						processedNetworks[network.Name] = struct{}{}
+						northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
+					}
+				} else if len(podRangeNames) == 0 && inf.NetworkIP == "" {
+					if ipv6Addr := ca.cloud.InterfaceIPv6Address(inf); ipv6Addr != "" {
+						klog.V(2).InfoS("found an IPv6-only interface on network", "nodeName", node.Name, "networkName", network.Name, "ipv6Address", ipv6Addr)
+						processedNetworks[network.Name] = struct{}{}
+						northInterfaces = append(northInterfaces, ca.northInterfaceFor(network, inf))
+					}
 				}
 			}
 			if ca.isDefaultNetwork(network.Name) && !hasNodeLabels {
@@ -166,7 +185,7 @@ func (ca *cloudCIDRAllocator) performMultiNetworkCIDRAllocation(node *v1.Node, i
 			}
 		}
 	}
-	if err = updateAnnotations(node, northInterfaces, additionalNodeNetworks); err != nil {
+	if err = ca.updateAnnotations(node, northInterfaces, additionalNodeNetworks); err != nil {
 		return nil, err
 	}
 	return defaultNwCIDRs, nil
@@ -227,7 +246,7 @@ func (ca *cloudCIDRAllocator) northInterfaceFor(network *networkv1.Network, inf 
 	}
 }
 
-func updateAnnotations(node *v1.Node, northInterfaces networkv1.NorthInterfacesAnnotation, additionalNodeNetworks networkv1.MultiNetworkAnnotation) error {
+func (ca *cloudCIDRAllocator) updateAnnotations(node *v1.Node, northInterfaces networkv1.NorthInterfacesAnnotation, additionalNodeNetworks networkv1.MultiNetworkAnnotation) error {
 	northInterfaceAnn, err := networkv1.MarshalNorthInterfacesAnnotation(northInterfaces)
 	if err != nil {
 		klog.ErrorS(err, "Failed to marshal the north interfaces annotation for multi-networking", "nodeName", node.Name)
@@ -242,11 +261,13 @@ func updateAnnotations(node *v1.Node, northInterfaces networkv1.NorthInterfacesA
 		node.Annotations = make(map[string]string)
 	}
 	node.Annotations[networkv1.NorthInterfacesAnnotationKey] = northInterfaceAnn
-	capacity, err := allocateIPCapacity(node, additionalNodeNetworks)
-	if err != nil {
-		return err
+	if !ca.populateNodeNetworkConfig {
+		capacity, err := allocateIPCapacity(node, additionalNodeNetworks)
+		if err != nil {
+			return err
+		}
+		node.Status.Capacity = capacity
 	}
-	node.Status.Capacity = capacity
 	node.Annotations[networkv1.MultiNetworkAnnotationKey] = additionalNodeNwAnn
 	return nil
 }
@@ -259,7 +280,7 @@ func allocateIPCapacity(node *v1.Node, nodeNetworks networkv1.MultiNetworkAnnota
 	}
 	// Rebuild the IP capacity for all the networks on the node by deleting the existing IP capacities first.
 	for name := range resourceList {
-		if strings.HasPrefix(name.String(), networkv1.NetworkResourceKeyPrefix) && strings.HasSuffix(name.String(), ".IP") {
+		if utilnode.IsMultiNetworkIPResource(name) {
 			delete(resourceList, name)
 		}
 	}
@@ -278,6 +299,18 @@ func resourceName(name string) string {
 	return parts[len(parts)-1]
 }
 
+// overprovisionedCapacity returns the schedulable multi-network IP count from
+// raw address count: 1 -> 1 (single-IP ANE or host-local), >1 -> raw >> 1.
+func overprovisionedCapacity(raw int64) int64 {
+	if raw <= 0 {
+		return 0
+	}
+	if raw == 1 {
+		return 1
+	}
+	return raw >> 1
+}
+
 func getNodeCapacity(nw networkv1.NodeNetwork) (int64, error) {
 	if len(nw.Cidrs) < 1 {
 		return -1, fmt.Errorf("network %s is missing CIDRs", nw.Name)
@@ -286,13 +319,7 @@ func getNodeCapacity(nw networkv1.NodeNetwork) (int64, error) {
 	if err != nil {
 		return -1, err
 	}
-	var ipCount int64 = 1
-	size := netutils.RangeSize(ipNet)
-	if size > 1 {
-		// The number of IPs supported are halved and returned for overprovisioning purposes.
-		ipCount = size >> 1
-	}
-	return ipCount, nil
+	return overprovisionedCapacity(netutils.RangeSize(ipNet)), nil
 }
 
 func getUpNetworks(node *v1.Node) (map[string]struct{}, error) {
@@ -353,4 +380,217 @@ func (ca *cloudCIDRAllocator) NetworkToNodes(network *networkv1.Network) error {
 		_ = ca.AllocateOrOccupyCIDR(node)
 	}
 	return nil
+}
+
+func (ca *cloudCIDRAllocator) enqueueAllNodesCapacity() {
+	if ca.capacityQueue == nil {
+		return
+	}
+	nodes, err := ca.nodeLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list nodes for multi-network capacity reconciliation")
+		return
+	}
+	for _, node := range nodes {
+		ca.enqueueCapacity(node.Name)
+	}
+}
+
+// syncNodeIPCapacity recomputes and patches only networking.gke.io.networks/*.IP
+// extended resources on nodeName without calling the GCE API.
+func (ca *cloudCIDRAllocator) syncNodeIPCapacity(nodeName string) error {
+	node, err := ca.nodeLister.Get(nodeName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+
+	networks, err := ca.networksLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("failed to list networks for node %q capacity sync: %w", nodeName, err)
+	}
+
+	var (
+		publishedByNet map[string][]string
+		synced         bool
+	)
+	if ca.cidrStore != nil {
+		publishedByNet, synced = ca.cidrStore.Get(nodeName)
+	}
+	northNetworks := parseNorthNetworkSet(node)
+	podsCap := node.Status.Capacity.Pods().Value()
+
+	desiredIPCapacity := make(v1.ResourceList)
+	for _, nw := range networks {
+		if ca.isDefaultNetwork(nw.Name) {
+			continue
+		}
+		if !meta.IsStatusConditionTrue(nw.Status.Conditions, string(networkv1.NetworkConditionStatusReady)) {
+			continue
+		}
+
+		resKey := v1.ResourceName(networkv1.NetworkResourceKeyPrefix + nw.Name + ".IP")
+		_, attached := northNetworks[nw.Name]
+
+		if ca.isDeviceNetwork(nw) {
+			if attached {
+				desiredIPCapacity[resKey] = *resource.NewQuantity(1, resource.DecimalSI)
+			}
+			continue
+		}
+		if nw.Spec.Type != networkv1.L3NetworkType {
+			continue
+		}
+
+		extV4, extV6 := externalIPAMModes(nw)
+		stack := effectiveNetworkStackType(nw)
+		needsInternal := ((stack == networkv1.IPv4StackType || stack == networkv1.DualStackType) && !extV4) ||
+			((stack == networkv1.IPv6StackType || stack == networkv1.DualStackType) && !extV6)
+		if needsInternal && !synced {
+			// Preserve existing *.IP keys across controller restarts until the status
+			// controller completes its initial GCE sync for this node.
+			if existingQty, ok := node.Status.Capacity[resKey]; ok {
+				desiredIPCapacity[resKey] = existingQty.DeepCopy()
+			}
+			continue
+		}
+
+		ipCap := computeL3NetworkCapacity(nw, publishedByNet[nw.Name], attached, podsCap)
+		if ipCap > 0 {
+			desiredIPCapacity[resKey] = *resource.NewQuantity(ipCap, resource.DecimalSI)
+		}
+	}
+
+	return utilnode.PatchNodeMultiNetworkIPCapacity(ca.client, node.Name, node.Status.Capacity, desiredIPCapacity)
+}
+
+// isDeviceNetwork reports whether network is a Device-mode network either by
+// Network.Spec.Type or by GKENetworkParamSet.Spec.DeviceMode.
+func (ca *cloudCIDRAllocator) isDeviceNetwork(network *networkv1.Network) bool {
+	if network.Spec.Type == networkv1.DeviceNetworkType {
+		return true
+	}
+	if network.Spec.ParametersRef == nil {
+		return false
+	}
+	gnp, err := ca.gnpLister.Get(network.Spec.ParametersRef.Name)
+	return err == nil && gnp != nil && gnp.Spec.DeviceMode != ""
+}
+
+// interfaceMatchesNetworkStack enforces strict equality between inf's effective
+// GCE IP stack (derived from NetworkIP/AliasIpRanges and IPv6 addresses) and
+// network's effective StackType for additional multi-network attachments.
+func (ca *cloudCIDRAllocator) interfaceMatchesNetworkStack(network *networkv1.Network, inf *compute.NetworkInterface) bool {
+	if inf == nil {
+		return false
+	}
+	hasIPv4 := inf.NetworkIP != "" || len(inf.AliasIpRanges) > 0
+	hasIPv6 := ca.cloud.InterfaceIPv6Address(inf) != ""
+	var nicStack networkv1.StackType
+	switch {
+	case hasIPv4 && hasIPv6:
+		nicStack = networkv1.DualStackType
+	case hasIPv4:
+		nicStack = networkv1.IPv4StackType
+	case hasIPv6:
+		nicStack = networkv1.IPv6StackType
+	default:
+		return false
+	}
+	return nicStack == effectiveNetworkStackType(network)
+}
+
+// effectiveNetworkStackType returns network's StackType, defaulting empty to ipv4.
+func effectiveNetworkStackType(network *networkv1.Network) networkv1.StackType {
+	if network == nil || network.Spec.StackType == "" {
+		return networkv1.IPv4StackType
+	}
+	return network.Spec.StackType
+}
+
+// externalIPAMModes reports whether network uses external IPAM for IPv4
+// (IPAMMode=External or ExternalDHCP4=true) and for IPv6 (IPAMMode6=External).
+func externalIPAMModes(network *networkv1.Network) (extV4, extV6 bool) {
+	if network == nil {
+		return false, false
+	}
+	extV4 = (network.Spec.IPAMMode != nil && *network.Spec.IPAMMode == networkv1.ExternalMode) ||
+		(network.Spec.ExternalDHCP4 != nil && *network.Spec.ExternalDHCP4)
+	extV6 = network.Spec.IPAMMode6 != nil && *network.Spec.IPAMMode6 == networkv1.ExternalMode
+	return extV4, extV6
+}
+
+// parseNorthNetworkSet returns the set of Network names present in node's
+// north-interfaces annotation, logging and returning an empty set if invalid.
+func parseNorthNetworkSet(node *v1.Node) map[string]struct{} {
+	set := make(map[string]struct{})
+	if node == nil || node.Annotations == nil {
+		return set
+	}
+	ann, ok := node.Annotations[networkv1.NorthInterfacesAnnotationKey]
+	if !ok {
+		return set
+	}
+	northIfaces, err := networkv1.ParseNorthInterfacesAnnotation(ann)
+	if err != nil {
+		klog.Warningf("Ignoring unparseable north-interfaces annotation on node %q: %v", node.Name, err)
+		return set
+	}
+	for _, ni := range northIfaces {
+		set[ni.Network] = struct{}{}
+	}
+	return set
+}
+
+// computeL3NetworkCapacity computes the schedulable IP capacity for an L3
+// network on one node. Internal IP families use half-overprovisioned address
+// counts from cidrs (via overprovisionedCapacity); External IPAM families use
+// podsCap when the node carries the network in north-interfaces (and 0
+// otherwise). Dual-stack networks take min(v4Cap, v6Cap).
+func computeL3NetworkCapacity(network *networkv1.Network, cidrs []string, attached bool, podsCap int64) int64 {
+	var rawV4, rawV6 int64
+	for _, cidrStr := range cidrs {
+		_, ipNet, err := net.ParseCIDR(cidrStr)
+		if err != nil {
+			klog.Warningf("Skipping unparseable CIDR %q for network %q: %v", cidrStr, network.Name, err)
+			continue
+		}
+		if isIP6(ipNet) {
+			rawV6 += netutils.RangeSize(ipNet)
+		} else {
+			rawV4 += netutils.RangeSize(ipNet)
+		}
+	}
+
+	extV4, extV6 := externalIPAMModes(network)
+	v4Cap := overprovisionedCapacity(rawV4)
+	if extV4 {
+		if attached {
+			v4Cap = podsCap
+		} else {
+			v4Cap = 0
+		}
+	}
+	v6Cap := overprovisionedCapacity(rawV6)
+	if extV6 {
+		if attached {
+			v6Cap = podsCap
+		} else {
+			v6Cap = 0
+		}
+	}
+
+	switch effectiveNetworkStackType(network) {
+	case networkv1.IPv6StackType:
+		return v6Cap
+	case networkv1.DualStackType:
+		if v4Cap < v6Cap {
+			return v4Cap
+		}
+		return v6Cap
+	default:
+		return v4Cap
+	}
 }

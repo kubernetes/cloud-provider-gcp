@@ -40,4 +40,9 @@ type NodeIPAMControllerConfiguration struct {
 	// when the cluster-level "enable-multi-networking" flag is true to enable
 	// the multi-networking related logics such as multi-networking IPAM.
 	EnableMultiNetworking bool
+	// PopulateNodeNetworkConfig is derived from --populate-node-network-config or
+	// --enable-dynamic-pod-ip-controller and delegates pod CIDR discovery for L3
+	// networks (used to compute IP capacity) to dynamicpodip's in-process
+	// PublishedPodCIDRStore.
+	PopulateNodeNetworkConfig bool
 }
