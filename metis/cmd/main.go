@@ -17,22 +17,37 @@ package main
 
 import (
 	"flag"
+	"log"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"k8s.io/component-base/logs"
 	"k8s.io/klog/v2"
 )
 
+const logFlushFreq = 5 * time.Second
+
+// klogWriter bridges the standard log package to klog so library log output
+// respects klog's configured destination (including file-only logging in CNI mode).
+type klogWriter struct{}
+
+func (klogWriter) Write(data []byte) (int, error) {
+	klog.InfoDepth(1, string(data))
+	return len(data), nil
+}
+
 func main() {
-	defer logs.FlushLogs()
+	defer klog.Flush()
 	klog.InitFlags(nil)
 	// Opt into the new klog behavior so that -stderrthreshold is honored even
 	// when -logtostderr=true (the default).
 	// Ref: kubernetes/klog#212, kubernetes/klog#432
 	_ = flag.Set("legacy_stderr_threshold_behavior", "false")
 	_ = flag.Set("stderrthreshold", "INFO")
-	logs.InitLogs()
+	log.SetOutput(klogWriter{})
+	log.SetFlags(0)
+	klog.StartFlushDaemon(logFlushFreq)
+	defer klog.StopFlushDaemon()
 
 	// Base command (defaults to CNI plugin mode)
 	rootCmd := &cobra.Command{
