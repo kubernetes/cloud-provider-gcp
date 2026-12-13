@@ -311,7 +311,8 @@ func (g *ContainerRegistryProvider) provideNodeSACredentials(image string) crede
 
 	var parsedBlob TokenBlob
 	if err := json.Unmarshal([]byte(tokenJSONBlob), &parsedBlob); err != nil {
-		klog.Errorf("while parsing json blob %s: %v", tokenJSONBlob, err)
+		// Do not log the response body: it carries the access token.
+		klog.Errorf("while parsing json blob of length %d: %v", len(tokenJSONBlob), err)
 		return cfg
 	}
 

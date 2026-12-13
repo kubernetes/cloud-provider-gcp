@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"k8s.io/klog/v2"
 )
 
 type mockTransport struct {
@@ -228,5 +230,56 @@ func TestProvide_WorkloadIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProvideNodeSACredentials_ParseErrorDoesNotLogBody(t *testing.T) {
+	const secret = "ya29.secret-node-sa-token"
+	metadataResponses := map[string]string{
+		// Not valid JSON, but contains a token.
+		"instance/service-accounts/default/token": `{"access_token": "` + secret + `", "expires_in": 3600`,
+		"instance/service-accounts/default/email": "node-sa@project.gserviceaccount.com",
+	}
+	httpClient := &http.Client{
+		Transport: &mockTransport{
+			roundTripFunc: func(req *http.Request) (*http.Response, error) {
+				path := strings.TrimPrefix(req.URL.Path, "/computeMetadata/v1/")
+				if resp, ok := metadataResponses[path]; ok {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewBufferString(resp)),
+						Header:     make(http.Header),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(bytes.NewBufferString("")),
+				}, nil
+			},
+		},
+	}
+
+	var logs bytes.Buffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&logs)
+	defer func() {
+		klog.SetOutput(io.Discard)
+		klog.LogToStderr(true)
+	}()
+
+	provider := &ContainerRegistryProvider{
+		MetadataProvider: MetadataProvider{Client: httpClient},
+	}
+	cfg := provider.provideNodeSACredentials("gcr.io/my-project/my-image:latest")
+	klog.Flush()
+
+	if len(cfg) != 0 {
+		t.Errorf("expected empty config on parse error, got: %+v", cfg)
+	}
+	if !strings.Contains(logs.String(), "while parsing json blob") {
+		t.Fatalf("expected parse error to be logged, got: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), secret) {
+		t.Errorf("access token leaked into logs: %q", logs.String())
 	}
 }
