@@ -269,7 +269,7 @@ func (c *NodeNetworkConfigSpecController) reconcile(ctx context.Context, nnc *nn
 
 	// Set status condition to Updating before mutating GCE
 	if err := c.updateNNCStatus(ctx, nnc, func(target *nncv1.NodeNetworkConfig) {
-		setNNCCondition(target, string(nncv1.NodeNetworkConfigConditionReady), metav1.ConditionFalse, "Updating", "Updating GCE VM IP alias ranges")
+		setNNCCondition(target, string(nncv1.NodeNetworkConfigConditionReady), metav1.ConditionFalse, nncReasonUpdating, "Updating GCE VM IP alias ranges")
 	}); err != nil {
 		return fmt.Errorf("failed to update status condition to Updating: %w", err)
 	}
@@ -302,8 +302,13 @@ func (c *NodeNetworkConfigSpecController) reconcile(ctx context.Context, nnc *nn
 			nnc.Name, network, networkURL, netChanges.additions, netChanges.removals, sel.Range, sel.Candidates)
 
 		if tb, ok := c.backend.(TopUpBackend); ok && len(netChanges.additions) > 0 {
+			// Ask for a status sync as additions complete, not only once
+			// the whole batch has: with top-ups extending the batch, the
+			// Pods whose IPs were created first would otherwise wait for
+			// the one created last.
+			publishProgress := func() { c.statusTrigger.EnqueueNode(nnc.Name) }
 			err = tb.MutateWithTopUp(ctx, providerID, networkURL, netChanges.additions, netChanges.removals, sel,
-				c.additionDemandFunc(nnc, network, ifaces))
+				c.additionDemandFunc(nnc, network, ifaces), publishProgress)
 		} else {
 			err = c.backend.Mutate(ctx, providerID, networkURL, netChanges.additions, netChanges.removals, sel)
 		}
@@ -640,7 +645,6 @@ func (c *NodeNetworkConfigSpecController) additionDemandFunc(snapshot *nncv1.Nod
 	if cap := capacity[network]; cap > baseline {
 		baseline = cap
 	}
-
 	// The returned function carries two pieces of state from one call to
 	// the next. It is the only code that reads or writes them, and it is
 	// called from one goroutine at a time (see AdditionDemandFunc), so
