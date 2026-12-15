@@ -85,7 +85,9 @@ if [ ! -d "${RUN_DIR}" ]; then
 fi
 
 echo "Installing ginkgo binary"
-GOBIN="${LOCAL_BIN}" go install github.com/onsi/ginkgo/v2/ginkgo@latest
+pushd "${REPO_ROOT}/test/e2e"
+GOBIN="${LOCAL_BIN}" go install github.com/onsi/ginkgo/v2/ginkgo
+popd
 cp "${LOCAL_BIN}/ginkgo" "${RUN_DIR}/ginkgo"
 
 echo "Downloading installing kubectl (${K8S_VERSION})"
