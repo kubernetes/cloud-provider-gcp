@@ -8,6 +8,7 @@ import (
 	"k8s.io/client-go/rest"
 	cloudprovider "k8s.io/cloud-provider"
 	nodeipamconfig "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/config"
+	"k8s.io/cloud-provider/app"
 	cloudcontrollerconfig "k8s.io/cloud-provider/app/config"
 	"k8s.io/cloud-provider/config"
 	genericcontrollermanager "k8s.io/controller-manager/app"
@@ -222,7 +223,7 @@ func TestStartNodeIpamController(t *testing.T) {
 			client := k8sfake.NewSimpleClientset()
 			tc.ccmConfig.SharedInformers = informers.NewSharedInformerFactory(client, 0)
 
-			_, _, err := startNodeIpamController(tc.ccmConfig.Complete(), tc.nodeIPAMConfig, ctx, &fakeCloudProvider{})
+			_, _, err := startNodeIpamController(tc.ccmConfig.Complete(), tc.nodeIPAMConfig, ctx, &fakeCloudProvider{}, nil)
 
 			if err == nil && tc.wantErr {
 				t.Fatalf("startNodeIpamController succeeded, want error")
@@ -231,5 +232,93 @@ func TestStartNodeIpamController(t *testing.T) {
 				t.Fatalf("startNodeIpamController(): %v", err)
 			}
 		})
+	}
+}
+
+func TestValidateNodeIPAMDynamicPodIPConfig(t *testing.T) {
+	testCases := []struct {
+		desc           string
+		controllers    []string
+		nodeIPAMConfig nodeipamconfig.NodeIPAMControllerConfiguration
+		wantErr        bool
+	}{
+		{
+			desc:        "disabled multi-networking allows omitted dynamicpodip",
+			controllers: []string{"*"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     false,
+				PopulateNodeNetworkConfig: true,
+			},
+			wantErr: false,
+		},
+		{
+			desc:        "enabled multi-networking with populate flag off allows disabled dynamicpodip",
+			controllers: []string{"*"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     true,
+				PopulateNodeNetworkConfig: false,
+			},
+			wantErr: false,
+		},
+		{
+			desc:        "enabled multi-networking with populate flag fails without dynamicpodip",
+			controllers: []string{"*"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     true,
+				PopulateNodeNetworkConfig: true,
+			},
+			wantErr: true,
+		},
+		{
+			desc:        "enabled multi-networking with populate flag succeeds when dynamicpodip is enabled",
+			controllers: []string{"*", "dynamicpodip"},
+			nodeIPAMConfig: nodeipamconfig.NodeIPAMControllerConfiguration{
+				EnableMultiNetworking:     true,
+				PopulateNodeNetworkConfig: true,
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			err := validateNodeIPAMDynamicPodIPConfig(tc.controllers, tc.nodeIPAMConfig)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateNodeIPAMDynamicPodIPConfig() err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestStartNodeIpamControllerWrapper_DoesNotMutateSharedConfig(t *testing.T) {
+	origPopulate := populateNodeNetworkConfig
+	origDynamicPodIP := enableDynamicPodIPController
+	defer func() {
+		populateNodeNetworkConfig = origPopulate
+		enableDynamicPodIPController = origDynamicPodIP
+	}()
+
+	populateNodeNetworkConfig = true
+	enableDynamicPodIPController = false
+
+	ctrl := &nodeIPAMController{}
+	ctrl.nodeIPAMControllerOptions.NodeIPAMControllerConfiguration = &ctrl.nodeIPAMControllerConfiguration
+	ctrl.nodeIPAMControllerOptions.EnableMultiNetworking = true
+
+	completed := (&cloudcontrollerconfig.Config{}).Complete()
+	completed.ComponentConfig.Generic.Controllers = []string{"*"}
+
+	initFn := ctrl.startNodeIpamControllerWrapper(app.ControllerInitContext{}, completed, &fakeCloudProvider{})
+
+	// Wrapper construction runs even when nodeipam is disabled (e.g. multi-tenancy)
+	// and must not mutate the shared NodeIPAMControllerConfiguration.
+	if ctrl.nodeIPAMControllerConfiguration.PopulateNodeNetworkConfig {
+		t.Fatalf("expected shared NodeIPAMControllerConfiguration.PopulateNodeNetworkConfig to remain false")
+	}
+
+	// Returned InitFunc must still see PopulateNodeNetworkConfig=true on its local
+	// copy and fail validation when dynamicpodip is missing.
+	if _, _, err := initFn(t.Context(), genericcontrollermanager.ControllerContext{}); err == nil {
+		t.Fatalf("expected InitFunc to fail validation when dynamicpodip is disabled")
 	}
 }

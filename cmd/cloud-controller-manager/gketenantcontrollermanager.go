@@ -145,6 +145,9 @@ func startGKETenantControllerManager(mgrCfg gkeTenantControllerManagerConfig) (c
 			// overwriting the global "default" NodeTopology CR with tenant-specific subnets.
 			// We only enable this feature if the current controller belongs to the supervisor.
 			tenantNodeIPAMConfig := mgrCfg.nodeIPAMConfig
+			// `gke-tenant-controller-manager` does not yet wire per-`ProviderConfig`
+			// `dynamicpodip` controllers or `PublishedPodCIDRStore`.
+			tenantNodeIPAMConfig.PopulateNodeNetworkConfig = false
 			defaultNetworkName := ""
 			if !utils.IsSupervisor(cfg.ProviderConfig) {
 				defaultNetworkName = cfg.ProviderConfig.Name + "-default"
@@ -176,6 +179,7 @@ func startGKETenantControllerManager(mgrCfg gkeTenantControllerManagerConfig) (c
 				ipam.CIDRAllocatorType(mgrCfg.completedConfig.ComponentConfig.KubeCloudShared.CIDRAllocatorType),
 				cfg.ControllerContext.ControllerManagerMetrics,
 				defaultNetworkName,
+				nil,
 			)
 			if err != nil {
 				return err
