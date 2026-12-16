@@ -153,11 +153,6 @@ func (p *Plugin) CmdCheck(args *skel.CmdArgs) error {
 	return p.cmdCheck(args)
 }
 
-// CmdCheckResult executes the CNI CHECK workflow, enabling programmatic in-process invocation.
-func (p *Plugin) CmdCheckResult(args *skel.CmdArgs) error {
-	return p.cmdCheck(args)
-}
-
 func (p *Plugin) cmdCheck(args *skel.CmdArgs) error {
 	session, err := p.prepare(args, "CHECK")
 	if err != nil {

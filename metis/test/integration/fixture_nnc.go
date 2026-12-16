@@ -14,21 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Subsystem: Kubernetes NodeNetworkConfig CRD operations and API server semantics.
-//
-// Scope & Architecture:
-// This file owns the simulated Kubernetes API server environment for
-// NodeNetworkConfig (NNC) custom resources. It manages client-go reaction rules,
-// API server generation auto-increment semantics, and NNC spec/status queries.
-// Any custom API server reactions or NNC object inspection helpers belong in
-// this file.
-
 package integration
 
 import (
-	"fmt"
 	"strconv"
-	"time"
 
 	nncv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/nodenetworkconfig/v1"
 	nncfake "github.com/GoogleCloudPlatform/gke-networking-api/client/nodenetworkconfig/clientset/versioned/fake"
@@ -38,14 +27,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgotesting "k8s.io/client-go/testing"
 )
-
-// customReactor stores a client-go reaction rule to prepend to the fake NNC
-// clientset.
-type customReactor struct {
-	verb     string
-	resource string
-	reaction clientgotesting.ReactionFunc
-}
 
 // emulateAPIServerSemantics installs a reactor on the fake NodeNetworkConfig
 // clientset that reproduces the three apiserver behaviours the controllers
@@ -84,7 +65,7 @@ func emulateAPIServerSemantics(c *nncfake.Clientset) {
 				before, _ = existing.(*nncv1.NodeNetworkConfig)
 			}
 			after = obj.DeepCopy()
-			// Status subresource isolation: a write to /status must preserve the stored spec.
+			// Status subresource isolation: /status writes preserve stored spec.
 			if action.GetSubresource() == "status" && before != nil {
 				after.Spec = *before.Spec.DeepCopy()
 			}
@@ -112,8 +93,8 @@ func emulateAPIServerSemantics(c *nncfake.Clientset) {
 			return false, nil, nil
 		}
 
-		// Metadata synthesis: resourceVersion changes on every write,
-		// and generation increments only when a non-status write modifies the spec.
+		// Metadata synthesis: resourceVersion changes on every write, and
+		// generation increments only when a non-status write modifies the spec.
 		prevRV, prevGen := 0, int64(0)
 		if before != nil {
 			prevRV, _ = strconv.Atoi(before.ResourceVersion)
@@ -129,7 +110,6 @@ func emulateAPIServerSemantics(c *nncfake.Clientset) {
 			after.Generation = prevGen
 		}
 
-		// Persist the synthesized object to the tracker.
 		var err error
 		if before == nil {
 			err = c.Tracker().Create(gvr, after, ns)
@@ -143,19 +123,18 @@ func emulateAPIServerSemantics(c *nncfake.Clientset) {
 	})
 }
 
-// NNC fetches the current NodeNetworkConfig object for this node from the fake
-// clientset.
-func (n *nodeHandle) NNC() *nncv1.NodeNetworkConfig {
-	n.fixture.t.Helper()
-	nnc, err := n.fixture.nncClient.NetworkingV1().NodeNetworkConfigs().Get(n.fixture.ctx, n.name, metav1.GetOptions{})
+// NNC fetches the current NodeNetworkConfig object from the fake clientset.
+func (f *Fixture) NNC() *nncv1.NodeNetworkConfig {
+	f.t.Helper()
+	nnc, err := f.nncClient.NetworkingV1().NodeNetworkConfigs().Get(f.ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
-		n.fixture.t.Fatalf("failed to get NodeNetworkConfig for %s: %v", n.name, err)
+		f.t.Fatalf("failed to get NodeNetworkConfig: %v", err)
 	}
 	return nnc
 }
 
-// StatusCIDRs extracts the CIDRs from NodeNetworkConfig.status.podCIDRs for
-// the default network.
+// StatusCIDRs extracts the CIDRs from NodeNetworkConfig.status.podCIDRs for the
+// default network.
 func StatusCIDRs(nnc *nncv1.NodeNetworkConfig) []string {
 	var cidrs []string
 	for _, pc := range nnc.Status.PodCIDRs {
@@ -166,38 +145,9 @@ func StatusCIDRs(nnc *nncv1.NodeNetworkConfig) []string {
 	return cidrs
 }
 
-// StatusReady checks if the NodeNetworkConfig has Condition Ready=True.
+// StatusReady reports whether the NodeNetworkConfig has Condition Ready=True.
 func StatusReady(nnc *nncv1.NodeNetworkConfig) bool {
 	return apimeta.IsStatusConditionTrue(nnc.Status.Conditions, string(nncv1.NodeNetworkConfigConditionReady))
-}
-
-// SpecPods returns the requested pod capacity for the default network in NNC
-// spec.
-func SpecPods(nnc *nncv1.NodeNetworkConfig) int32 {
-	for _, a := range nnc.Spec.Allocations {
-		if a.Network == defaultNetwork {
-			return a.Pods
-		}
-	}
-	return 0
-}
-
-// SettledSpecPods polls until spec.allocations stops changing, then returns
-// the settled value.
-func (n *nodeHandle) SettledSpecPods() int32 {
-	n.fixture.t.Helper()
-	var last int32 = -1
-	n.fixture.Eventually(fmt.Sprintf("spec.allocations settles on %s", n.name), func(a *Assert) {
-		current := SpecPods(n.NNC())
-		if a.Check(current == last && current > 0, "spec.allocations still changing: %d", current) {
-			return
-		}
-		last = current
-	})
-	n.fixture.Consistently(fmt.Sprintf("spec.allocations stays at settled value on %s", n.name), 200*time.Millisecond, func(a *Assert) {
-		a.Equal("spec.allocations", SpecPods(n.NNC()), last)
-	})
-	return last
 }
 
 // ReleasableCIDRs extracts CIDRs from NodeNetworkConfig.spec.releasableCIDRs
@@ -212,25 +162,24 @@ func ReleasableCIDRs(nnc *nncv1.NodeNetworkConfig) []string {
 	return cidrs
 }
 
-// AddReleasableCIDR appends a CIDR to NodeNetworkConfig.spec.releasableCIDRs
-// for this node.
-func (n *nodeHandle) AddReleasableCIDR(cidr string) {
-	n.fixture.t.Helper()
-	nnc := n.NNC().DeepCopy()
+// AddReleasableCIDR appends a CIDR to NodeNetworkConfig.spec.releasableCIDRs.
+func (f *Fixture) AddReleasableCIDR(cidr string) {
+	f.t.Helper()
+	nnc := f.NNC().DeepCopy()
 	nnc.Spec.ReleasableCIDRs = append(nnc.Spec.ReleasableCIDRs, nncv1.PodCIDR{
 		Network: defaultNetwork,
 		CIDR:    cidr,
 	})
-	if _, err := n.fixture.nncClient.NetworkingV1().NodeNetworkConfigs().Update(n.fixture.ctx, nnc, metav1.UpdateOptions{}); err != nil {
-		n.fixture.t.Fatalf("failed to add releasable CIDR %s on %s: %v", cidr, n.name, err)
+	if _, err := f.nncClient.NetworkingV1().NodeNetworkConfigs().Update(f.ctx, nnc, metav1.UpdateOptions{}); err != nil {
+		f.t.Fatalf("failed to add releasable CIDR %s: %v", cidr, err)
 	}
 }
 
-// SetAllocationsPods updates NodeNetworkConfig.spec.allocations for the
-// default network on this node.
-func (n *nodeHandle) SetAllocationsPods(pods int32) {
-	n.fixture.t.Helper()
-	nnc := n.NNC().DeepCopy()
+// SetAllocationsPods updates NodeNetworkConfig.spec.allocations for the default
+// network.
+func (f *Fixture) SetAllocationsPods(pods int32) {
+	f.t.Helper()
+	nnc := f.NNC().DeepCopy()
 	found := false
 	for i, a := range nnc.Spec.Allocations {
 		if a.Network == defaultNetwork {
@@ -245,24 +194,7 @@ func (n *nodeHandle) SetAllocationsPods(pods int32) {
 			Pods:    pods,
 		})
 	}
-	if _, err := n.fixture.nncClient.NetworkingV1().NodeNetworkConfigs().Update(n.fixture.ctx, nnc, metav1.UpdateOptions{}); err != nil {
-		n.fixture.t.Fatalf("failed to set allocations pods to %d on %s: %v", pods, n.name, err)
+	if _, err := f.nncClient.NetworkingV1().NodeNetworkConfigs().Update(f.ctx, nnc, metav1.UpdateOptions{}); err != nil {
+		f.t.Fatalf("failed to set allocations pods to %d: %v", pods, err)
 	}
-}
-
-// NodeEvents returns the messages of the Events recorded against this node
-// with the given reason.
-func (n *nodeHandle) NodeEvents(reason string) []string {
-	n.fixture.t.Helper()
-	list, err := n.fixture.kubeClient.CoreV1().Events("").List(n.fixture.ctx, metav1.ListOptions{})
-	if err != nil {
-		n.fixture.t.Fatalf("failed to list events: %v", err)
-	}
-	var messages []string
-	for _, ev := range list.Items {
-		if ev.Reason == reason && ev.InvolvedObject.Kind == "Node" && ev.InvolvedObject.Name == n.name {
-			messages = append(messages, ev.Message)
-		}
-	}
-	return messages
 }
