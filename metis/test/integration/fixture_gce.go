@@ -19,6 +19,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	gcloud "github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud"
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta"
@@ -36,17 +37,23 @@ func (f *Fixture) updateNetworkInterfaceHook(_ context.Context, key *meta.Key, i
 	if !ok {
 		return fmt.Errorf("instance %v not found in mock store", key)
 	}
-	instance := obj.ToBeta()
-	for i, ni := range instance.NetworkInterfaces {
+	orig := obj.ToBeta()
+	for i, ni := range orig.NetworkInterfaces {
 		if ni.Name != ifaceName {
 			continue
 		}
 		if ni.Fingerprint != "" && iface.Fingerprint != ni.Fingerprint {
 			return fmt.Errorf("stale fingerprint for interface %q: got %q, want %q", ifaceName, iface.Fingerprint, ni.Fingerprint)
 		}
-		instance.NetworkInterfaces[i].AliasIpRanges = f.resolveAliasRanges(iface.AliasIpRanges)
-		instance.NetworkInterfaces[i].Fingerprint = fmt.Sprintf("fingerprint-%d", f.fingerprintSeq.Add(1))
-		mock.Objects[*key] = &gcloud.MockInstancesObj{Obj: instance}
+		// Copy-on-write so concurrent readers of previously returned
+		// *computebeta.Instance values do not race with this update.
+		updated := *orig
+		updated.NetworkInterfaces = slices.Clone(orig.NetworkInterfaces)
+		updatedNI := *ni
+		updatedNI.AliasIpRanges = f.resolveAliasRanges(iface.AliasIpRanges)
+		updatedNI.Fingerprint = fmt.Sprintf("fingerprint-%d", f.fingerprintSeq.Add(1))
+		updated.NetworkInterfaces[i] = &updatedNI
+		mock.Objects[*key] = &gcloud.MockInstancesObj{Obj: &updated}
 		return nil
 	}
 	return fmt.Errorf("network interface %q not found on mock instance %v", ifaceName, key)

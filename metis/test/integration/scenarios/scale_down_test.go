@@ -48,17 +48,13 @@ func TestScaleDownAndReleaseLoop(t *testing.T) {
 		a.True("NNC Ready condition", integration.StatusReady(nnc))
 	})
 
-	// Workload reduction: delete all pods so utilization drops and idle
-	// capacity can be released.
+	// Workload reduction: delete all pods so utilization drops below the low
+	// threshold and the daemon drains, expires, and marks the idle dynamic
+	// block releasable.
 	for i := 1; i <= integration.InitialUsableIPs; i++ {
 		f.DeletePod(fmt.Sprintf("pod-scale-%d", i))
 	}
 	f.DeletePod("pod-drain-target")
-
-	// Drain and release initiation: mark the idle block for release and
-	// reduce desired pods.
-	f.SetAllocationsPods(16)
-	f.AddReleasableCIDR(dynamicCIDR)
 
 	// Infrastructure release: CCM detaches the released alias range from GCE VM.
 	f.Eventually("GCE instance removes the released alias range", func(a *integration.Assert) {

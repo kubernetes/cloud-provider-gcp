@@ -17,28 +17,30 @@ limitations under the License.
 package integration
 
 import (
+	"fmt"
 	"strconv"
 
 	nncv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/nodenetworkconfig/v1"
 	nncfake "github.com/GoogleCloudPlatform/gke-networking-api/client/nodenetworkconfig/clientset/versioned/fake"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgotesting "k8s.io/client-go/testing"
 )
 
-// emulateAPIServerSemantics installs a reactor on the fake NodeNetworkConfig
-// clientset that reproduces the three apiserver behaviours the controllers
-// depend on and the fake tracker does not implement:
+// emulateAPIServerSemantics installs a lightweight reactor on the fake
+// NodeNetworkConfig clientset to reproduce the apiserver behaviours the
+// controllers depend on and the fake tracker does not implement:
 //
-//   - Status subresource isolation: a status write must not clobber spec
-//     fields written concurrently by the other side (the daemon patches spec
-//     while CCM writes status).
-//   - metadata.resourceVersion changes on every write. The metis watcher drops
-//     updates whose resourceVersion did not change.
-//   - metadata.generation increments when a non-status write changes the spec.
-//     The CCM spec controller drops updates whose generation did not change.
+//   - Bidirectional subresource isolation: /status writes preserve stored spec,
+//     and non-status writes preserve stored status.
+//   - Optimistic concurrency and existence checks: create returns AlreadyExists
+//     if present; update/patch return NotFound if absent and Conflict (409) if
+//     a non-empty incoming resourceVersion disagrees with the stored object.
+//   - Metadata synthesis: resourceVersion bumps on every write, and generation
+//     bumps only when a non-status write modifies spec.
 //
 // Writes go through the tracker rather than back through the clientset, because
 // the clientset lock is held while a reactor runs.
@@ -47,11 +49,13 @@ func emulateAPIServerSemantics(c *nncfake.Clientset) {
 		var (
 			gvr    = action.GetResource()
 			ns     = action.GetNamespace()
+			verb   = action.GetVerb()
+			subres = action.GetSubresource()
 			before *nncv1.NodeNetworkConfig
 			after  *nncv1.NodeNetworkConfig
 		)
 
-		switch action.GetVerb() {
+		switch verb {
 		case "create", "update":
 			objAct, ok := action.(interface{ GetObject() runtime.Object })
 			if !ok {
@@ -64,37 +68,62 @@ func emulateAPIServerSemantics(c *nncfake.Clientset) {
 			if existing, err := c.Tracker().Get(gvr, ns, obj.Name); err == nil {
 				before, _ = existing.(*nncv1.NodeNetworkConfig)
 			}
-			after = obj.DeepCopy()
-			// Status subresource isolation: /status writes preserve stored spec.
-			if action.GetSubresource() == "status" && before != nil {
-				after.Spec = *before.Spec.DeepCopy()
+			if verb == "create" && before != nil {
+				return true, nil, apierrors.NewAlreadyExists(gvr.GroupResource(), obj.Name)
 			}
+			if verb == "update" && before == nil {
+				return true, nil, apierrors.NewNotFound(gvr.GroupResource(), obj.Name)
+			}
+			after = obj.DeepCopy()
 
 		case "patch":
 			patch, ok := action.(clientgotesting.PatchAction)
 			if !ok {
 				return false, nil, nil
 			}
-			if existing, err := c.Tracker().Get(gvr, ns, patch.GetName()); err == nil {
-				before, _ = existing.(*nncv1.NodeNetworkConfig)
+			existing, err := c.Tracker().Get(gvr, ns, patch.GetName())
+			if err != nil {
+				return true, nil, err
 			}
-			handled, obj, err := clientgotesting.ObjectReaction(c.Tracker())(action)
+			before, ok = existing.(*nncv1.NodeNetworkConfig)
+			if !ok {
+				return false, nil, nil
+			}
+			// Apply the patch on an isolated scratch tracker so c.Tracker()
+			// emits a single watch event after RV/generation synthesis.
+			scratch := nncfake.NewSimpleClientset(before.DeepCopy())
+			handled, obj, err := clientgotesting.ObjectReaction(scratch.Tracker())(action)
 			if !handled || err != nil {
 				return handled, obj, err
 			}
-			stored, ok := obj.(*nncv1.NodeNetworkConfig)
+			patched, ok := obj.(*nncv1.NodeNetworkConfig)
 			if !ok {
 				return true, obj, nil
 			}
-			after = stored.DeepCopy()
+			after = patched.DeepCopy()
 
 		default:
 			// Let client-go handle Get, List, Watch, Delete, etc.
 			return false, nil, nil
 		}
 
+		if before != nil {
+			if after.ResourceVersion != "" && after.ResourceVersion != before.ResourceVersion {
+				return true, nil, apierrors.NewConflict(
+					gvr.GroupResource(),
+					before.Name,
+					fmt.Errorf("resourceVersion %q does not match current %q", after.ResourceVersion, before.ResourceVersion),
+				)
+			}
+			if subres == "status" {
+				after.Spec = *before.Spec.DeepCopy()
+			} else if subres == "" {
+				after.Status = *before.Status.DeepCopy()
+			}
+		}
+
 		// Metadata synthesis: resourceVersion changes on every write, and
-		// generation increments only when a non-status write modifies the spec.
+		// generation increments only when a non-status write modifies spec.
 		prevRV, prevGen := 0, int64(0)
 		if before != nil {
 			prevRV, _ = strconv.Atoi(before.ResourceVersion)
@@ -104,14 +133,14 @@ func emulateAPIServerSemantics(c *nncfake.Clientset) {
 
 		if before == nil {
 			after.Generation = 1
-		} else if action.GetSubresource() == "" && !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) {
+		} else if subres == "" && !apiequality.Semantic.DeepEqual(before.Spec, after.Spec) {
 			after.Generation = prevGen + 1
 		} else {
 			after.Generation = prevGen
 		}
 
 		var err error
-		if before == nil {
+		if verb == "create" {
 			err = c.Tracker().Create(gvr, after, ns)
 		} else {
 			err = c.Tracker().Update(gvr, after, ns)
@@ -160,41 +189,4 @@ func ReleasableCIDRs(nnc *nncv1.NodeNetworkConfig) []string {
 		}
 	}
 	return cidrs
-}
-
-// AddReleasableCIDR appends a CIDR to NodeNetworkConfig.spec.releasableCIDRs.
-func (f *Fixture) AddReleasableCIDR(cidr string) {
-	f.t.Helper()
-	nnc := f.NNC().DeepCopy()
-	nnc.Spec.ReleasableCIDRs = append(nnc.Spec.ReleasableCIDRs, nncv1.PodCIDR{
-		Network: defaultNetwork,
-		CIDR:    cidr,
-	})
-	if _, err := f.nncClient.NetworkingV1().NodeNetworkConfigs().Update(f.ctx, nnc, metav1.UpdateOptions{}); err != nil {
-		f.t.Fatalf("failed to add releasable CIDR %s: %v", cidr, err)
-	}
-}
-
-// SetAllocationsPods updates NodeNetworkConfig.spec.allocations for the default
-// network.
-func (f *Fixture) SetAllocationsPods(pods int32) {
-	f.t.Helper()
-	nnc := f.NNC().DeepCopy()
-	found := false
-	for i, a := range nnc.Spec.Allocations {
-		if a.Network == defaultNetwork {
-			nnc.Spec.Allocations[i].Pods = pods
-			found = true
-			break
-		}
-	}
-	if !found {
-		nnc.Spec.Allocations = append(nnc.Spec.Allocations, nncv1.Allocation{
-			Network: defaultNetwork,
-			Pods:    pods,
-		})
-	}
-	if _, err := f.nncClient.NetworkingV1().NodeNetworkConfigs().Update(f.ctx, nnc, metav1.UpdateOptions{}); err != nil {
-		f.t.Fatalf("failed to set allocations pods to %d: %v", pods, err)
-	}
 }

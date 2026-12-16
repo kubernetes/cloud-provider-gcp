@@ -111,12 +111,6 @@ func (p *Plugin) CmdDel(args *skel.CmdArgs) error {
 	return p.cmdDel(args)
 }
 
-// CmdDelResult executes the CNI DEL workflow without stdout formatting,
-// enabling programmatic in-process invocation.
-func (p *Plugin) CmdDelResult(args *skel.CmdArgs) error {
-	return p.cmdDel(args)
-}
-
 func (p *Plugin) cmdDel(args *skel.CmdArgs) error {
 	session, err := p.prepare(args, "DEL")
 	if err != nil {

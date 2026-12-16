@@ -39,21 +39,23 @@ res=0
 
 echo "Running staticcheck..."
 # Use if directly to capture output and handle exit code without triggering set -e
-if SC_OUT=$(staticcheck ./... 2>&1); then
-  echo "Passed."
-else
-  # Filter out the specific deprecation warning for NewSimpleClientset
-  # TODO(https://github.com/kubernetes/cloud-provider-gcp/issues/1262): Remove this once upstream generates apply configs.
-  FILTERED=$(echo "${SC_OUT}" | grep -v "NewSimpleClientset is deprecated" || true)
-
-  if [[ -z "${FILTERED}" ]]; then
-    echo "Passed (ignoring exempted warnings)."
+for sc_dir in . test/integration; do
+  if SC_OUT=$(cd "${sc_dir}" && staticcheck ./... 2>&1); then
+    echo "Passed (${sc_dir})."
   else
-    echo "Failed. Output:"
-    echo "${FILTERED}"
-    res=1
+    # Filter out the specific deprecation warning for NewSimpleClientset
+    # TODO(https://github.com/kubernetes/cloud-provider-gcp/issues/1262): Remove this once upstream generates apply configs.
+    FILTERED=$(echo "${SC_OUT}" | grep -v "NewSimpleClientset is deprecated" || true)
+
+    if [[ -z "${FILTERED}" ]]; then
+      echo "Passed (${sc_dir}, ignoring exempted warnings)."
+    else
+      echo "Failed (${sc_dir}). Output:"
+      echo "${FILTERED}"
+      res=1
+    fi
   fi
-fi
+done
 
 
 

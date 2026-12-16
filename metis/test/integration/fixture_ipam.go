@@ -101,7 +101,7 @@ func (f *Fixture) AllocatePod(id string) (ip, cidr string) {
 // DeletePod invokes the Metis CNI plugin's CmdDel workflow to release a pod IP.
 func (f *Fixture) DeletePod(id string) {
 	f.t.Helper()
-	if err := f.cniPlugin.CmdDelResult(f.cniCmdArgs(id)); err != nil {
+	if err := f.cniPlugin.CmdDel(f.cniCmdArgs(id)); err != nil {
 		f.t.Fatalf("CNI CmdDel(%s) failed: %v", id, err)
 	}
 }
@@ -110,7 +110,7 @@ func (f *Fixture) DeletePod(id string) {
 func (f *Fixture) BlockState(cidr string) store.CidrBlockState {
 	f.t.Helper()
 	var state string
-	row := f.store.DB().QueryRowContext(f.ctx, "SELECT state FROM cidr_blocks WHERE cidr = ?", cidr)
+	row := f.store.DB().QueryRowContext(f.ctx, "SELECT state FROM cidr_blocks WHERE cidr = ? AND network = ?", cidr, defaultNetwork)
 	if err := row.Scan(&state); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ""

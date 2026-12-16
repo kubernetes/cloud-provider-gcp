@@ -54,6 +54,7 @@ fmt: ## Format the Go source code.
 .PHONY: vet
 vet: ## Run standard go vet.
 	go vet ./...
+	cd test/integration && go vet ./...
 
 .PHONY: lint
 lint: ## Run style and static analysis checks.
@@ -73,7 +74,7 @@ test: ## Run the Go tests.
 
 .PHONY: integration-test
 integration-test: ## Run the daemon + CCM dynamic pod IP controller integration tests (separate module).
-	cd test/integration && go test ./...
+	cd test/integration && go test -race ./...
 
 .PHONY: proto
 proto: ## Generate code from proto files.
