@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	networkv1 "github.com/GoogleCloudPlatform/gke-networking-api/apis/network/v1"
 	computebeta "google.golang.org/api/compute/v0.beta"
 	"k8s.io/utils/clock"
 )
@@ -37,16 +38,74 @@ const (
 	DefaultCacheMaxAge = 10 * time.Minute
 )
 
+// aliasIPRange is one alias IP range on a GCE network interface.
+//
+// SubnetworkRangeName is the subnet secondary range the CIDR was carved from,
+// and is what distinguishes the Kubernetes networks that share an interface.
+// It is empty for ranges allocated from the subnet's primary range.
+type aliasIPRange struct {
+	IPCIDRRange         string
+	SubnetworkRangeName string
+}
+
+// aliasNetworkEndpoint is one ACTIVE AliasNetworkEndpoint (ANE) attached to a
+// GCE network interface: a single /32 (or /128) Pod IP that, unlike an alias
+// IP range, is not reusable once released.
+//
+// SubnetworkRangeName is the subnet secondary range the IP was allocated
+// from (the alias's effectiveSubnetworkRangeName), and plays the same role as
+// aliasIPRange.SubnetworkRangeName in attributing the IP to a Kubernetes
+// network.
+type aliasNetworkEndpoint struct {
+	// Name is the ANE resource name; it is the PodCIDR Id in
+	// NodeNetworkConfig status.
+	Name                string
+	IPCIDRRange         string
+	SubnetworkRangeName string
+}
+
 // networkInterface is a controller-internal, lightweight representation
 // of a GCE network interface.
 type networkInterface struct {
-	Name            string
-	Network         string
-	Subnetwork      string
-	AliasIPRanges   []string
-	ANECIDRs        []string
-	ANENames        map[string]string
+	Name              string
+	Network           string
+	Subnetwork        string
+	NetworkAttachment string
+	AliasIPRanges     []aliasIPRange
+	// ANEs are the ACTIVE AliasNetworkEndpoints attached to this interface.
+	ANEs []aliasNetworkEndpoint
+	// HasTransientANE records that an AliasNetworkEndpoint on this interface
+	// was observed in a transient (CREATING/DELETING) state and was left out
+	// of ANEs; the controllers defer until it settles.
 	HasTransientANE bool
+	// IPv6Address is the interface's IPv6 address, if any: the internal one,
+	// or the external one when Ipv6AccessType is EXTERNAL, as the cloud
+	// provider's GetIPV6Address resolves it. GCE assigns each interface a /96
+	// of which this is the first address.
+	IPv6Address string
+	// NetworkIP is the interface's primary internal IPv4 address, if any.
+	NetworkIP string
+}
+
+// effectiveStackType derives the effective IP stack supported by the NIC from
+// its GCE fields: IPv4 is present when the interface has a primary IPv4 address
+// or any IPv4 alias ranges/ANEs; IPv6 is present when IPv6Address is non-empty.
+func (ni *networkInterface) effectiveStackType() (networkv1.StackType, bool) {
+	if ni == nil {
+		return "", false
+	}
+	hasIPv4 := ni.NetworkIP != "" || len(ni.AliasIPRanges) > 0 || len(ni.ANEs) > 0
+	hasIPv6 := ni.IPv6Address != ""
+	switch {
+	case hasIPv4 && hasIPv6:
+		return networkv1.DualStackType, true
+	case hasIPv4:
+		return networkv1.IPv4StackType, true
+	case hasIPv6:
+		return networkv1.IPv6StackType, true
+	default:
+		return "", false
+	}
 }
 
 // toNetworkInterfaces converts a slice of GCE API computebeta.NetworkInterface
@@ -61,18 +120,40 @@ func toNetworkInterfaces(gceIfaces []*computebeta.NetworkInterface) []*networkIn
 			continue
 		}
 		ni := &networkInterface{
-			Name:       iface.Name,
-			Network:    iface.Network,
-			Subnetwork: iface.Subnetwork,
+			Name:              iface.Name,
+			Network:           iface.Network,
+			Subnetwork:        iface.Subnetwork,
+			NetworkAttachment: iface.NetworkAttachment,
+			IPv6Address:       interfaceIPv6Address(iface),
+			NetworkIP:         iface.NetworkIP,
 		}
 		for _, r := range iface.AliasIpRanges {
 			if r != nil && r.IpCidrRange != "" {
-				ni.AliasIPRanges = append(ni.AliasIPRanges, r.IpCidrRange)
+				ni.AliasIPRanges = append(ni.AliasIPRanges, aliasIPRange{
+					IPCIDRRange:         r.IpCidrRange,
+					SubnetworkRangeName: r.SubnetworkRangeName,
+				})
 			}
 		}
 		res[i] = ni
 	}
 	return res
+}
+
+// interfaceIPv6Address mirrors the cloud provider's getIPV6AddressFromInterface
+// for the beta API type: the internal IPv6 address, or the external one when
+// the interface's IPv6 access type is EXTERNAL.
+func interfaceIPv6Address(iface *computebeta.NetworkInterface) string {
+	if iface.Ipv6Address != "" || iface.Ipv6AccessType != "EXTERNAL" {
+		return iface.Ipv6Address
+	}
+	addr := ""
+	for _, ac := range iface.Ipv6AccessConfigs {
+		if ac != nil {
+			addr = ac.ExternalIpv6
+		}
+	}
+	return addr
 }
 
 // deepCopyInterfaces performs a deep copy of internal network interfaces to
@@ -87,22 +168,19 @@ func deepCopyInterfaces(ifaces []*networkInterface) []*networkInterface {
 			continue
 		}
 		niCopy := &networkInterface{
-			Name:            ni.Name,
-			Network:         ni.Network,
-			Subnetwork:      ni.Subnetwork,
-			HasTransientANE: ni.HasTransientANE,
+			Name:              ni.Name,
+			Network:           ni.Network,
+			Subnetwork:        ni.Subnetwork,
+			NetworkAttachment: ni.NetworkAttachment,
+			HasTransientANE:   ni.HasTransientANE,
+			IPv6Address:       ni.IPv6Address,
+			NetworkIP:         ni.NetworkIP,
 		}
 		if ni.AliasIPRanges != nil {
-			niCopy.AliasIPRanges = append([]string(nil), ni.AliasIPRanges...)
+			niCopy.AliasIPRanges = append([]aliasIPRange(nil), ni.AliasIPRanges...)
 		}
-		if ni.ANECIDRs != nil {
-			niCopy.ANECIDRs = append([]string(nil), ni.ANECIDRs...)
-		}
-		if ni.ANENames != nil {
-			niCopy.ANENames = make(map[string]string, len(ni.ANENames))
-			for k, v := range ni.ANENames {
-				niCopy.ANENames[k] = v
-			}
+		if ni.ANEs != nil {
+			niCopy.ANEs = append([]aliasNetworkEndpoint(nil), ni.ANEs...)
 		}
 		copy[i] = niCopy
 	}

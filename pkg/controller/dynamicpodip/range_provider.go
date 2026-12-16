@@ -140,9 +140,11 @@ func ParseSecondaryRangeConfigs(entries []string) []SecondaryRangeConfig {
 // StaticRangeProvider provides a static list of candidate secondary range
 // names, grouped by subnetwork, typically configured via CLI flag.
 type StaticRangeProvider struct {
-	defaultSubnet  string
-	configs        []SecondaryRangeConfig
-	activeBySubnet map[string][]string
+	defaultSubnet     string
+	configs           []SecondaryRangeConfig
+	activeBySubnet    map[string][]string
+	drainingBySubnet  map[string]sets.String
+	configuredSubnets sets.String
 }
 
 // NewStaticRangeProvider returns a CandidateRangeProvider backed by a fixed
@@ -159,16 +161,27 @@ func NewStaticRangeProvider(ranges []string) *StaticRangeProvider {
 func NewStaticRangeProviderWithDefaultSubnet(ranges []string, defaultSubnet string) *StaticRangeProvider {
 	configs := ParseSecondaryRangeConfigs(ranges)
 	activeBySubnet := make(map[string][]string)
+	drainingBySubnet := make(map[string]sets.String)
+	configuredSubnets := sets.NewString()
 	for _, cfg := range configs {
-		if cfg.Status == SecondaryRangeActive {
-			subnet := canonicalSubnetwork(cfg.Subnetwork)
+		subnet := canonicalSubnetwork(cfg.Subnetwork)
+		configuredSubnets.Insert(subnet)
+		switch cfg.Status {
+		case SecondaryRangeActive:
 			activeBySubnet[subnet] = append(activeBySubnet[subnet], cfg.Name)
+		case SecondaryRangeDraining:
+			if drainingBySubnet[subnet] == nil {
+				drainingBySubnet[subnet] = sets.NewString()
+			}
+			drainingBySubnet[subnet].Insert(cfg.Name)
 		}
 	}
 	return &StaticRangeProvider{
-		defaultSubnet:  canonicalSubnetwork(defaultSubnet),
-		configs:        configs,
-		activeBySubnet: activeBySubnet,
+		defaultSubnet:     canonicalSubnetwork(defaultSubnet),
+		configs:           configs,
+		activeBySubnet:    activeBySubnet,
+		drainingBySubnet:  drainingBySubnet,
+		configuredSubnets: configuredSubnets,
 	}
 }
 
@@ -238,6 +251,44 @@ func (s *StaticRangeProvider) GetCandidateRangesForSubnetwork(subnetwork string)
 // Configs returns all configured secondary ranges and their statuses.
 func (s *StaticRangeProvider) Configs() []SecondaryRangeConfig {
 	return append([]SecondaryRangeConfig{}, s.configs...)
+}
+
+func (s *StaticRangeProvider) subnetworkKeys(subnetwork string) []string {
+	canonical := canonicalSubnetwork(subnetwork)
+	if canonical == "" || (s.defaultSubnet != "" && canonical == s.defaultSubnet) {
+		var keys []string
+		if s.defaultSubnet != "" {
+			keys = append(keys, s.defaultSubnet)
+		}
+		keys = append(keys, "")
+		if s.defaultSubnet == "" && len(s.configuredSubnets) == 1 {
+			keys = append(keys, s.configuredSubnets.List()...)
+		}
+		return keys
+	}
+	return []string{canonical}
+}
+
+// HasSubnetworkConfig reports whether s explicitly configures any secondary
+// range entries (ACTIVE or DRAINING) governing subnetwork.
+func (s *StaticRangeProvider) HasSubnetworkConfig(subnetwork string) bool {
+	for _, key := range s.subnetworkKeys(subnetwork) {
+		if s.configuredSubnets.Has(key) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRangeDraining reports whether rangeName is explicitly marked DRAINING for
+// subnetwork (or globally unqualified when defaultSubnet is unset).
+func (s *StaticRangeProvider) IsRangeDraining(subnetwork, rangeName string) bool {
+	for _, key := range s.subnetworkKeys(subnetwork) {
+		if s.drainingBySubnet[key].Has(rangeName) {
+			return true
+		}
+	}
+	return s.defaultSubnet == "" && s.drainingBySubnet[""].Has(rangeName)
 }
 
 // Invalidate is a no-op for static ranges.

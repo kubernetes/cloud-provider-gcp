@@ -242,4 +242,25 @@ func TestStaticRangeProvider_MultiSubnet(t *testing.T) {
 	if res := provider.GetCandidateRangesForSubnetwork("subnet-unknown"); res != nil {
 		t.Errorf("expected nil for unknown subnet, got %v", res)
 	}
+
+	if !provider.HasSubnetworkConfig("subnet-1") || !provider.HasSubnetworkConfig("subnet-2") {
+		t.Errorf("expected HasSubnetworkConfig true for configured subnets")
+	}
+	if provider.HasSubnetworkConfig("subnet-unknown") {
+		t.Errorf("expected HasSubnetworkConfig false for unconfigured subnet")
+	}
+	if !provider.IsRangeDraining("subnet-1", "range-1b") {
+		t.Errorf("expected range-1b on subnet-1 to be draining")
+	}
+	if provider.IsRangeDraining("subnet-1", "range-1a") || provider.IsRangeDraining("subnet-2", "range-1b") {
+		t.Errorf("unexpected draining status for active or other-subnet range")
+	}
+
+	unqualifiedDraining := NewStaticRangeProviderWithDefaultSubnet([]string{"range-d=DRAINING"}, "subnet-1")
+	if !unqualifiedDraining.HasSubnetworkConfig("subnet-1") || unqualifiedDraining.HasSubnetworkConfig("subnet-2") {
+		t.Errorf("unexpected HasSubnetworkConfig results for unqualified draining entry")
+	}
+	if !unqualifiedDraining.IsRangeDraining("subnet-1", "range-d") {
+		t.Errorf("expected unqualified draining range to apply to default subnetwork")
+	}
 }
