@@ -41,17 +41,41 @@ type NetworkParams struct {
 	VPCSubnet         string
 	NetworkAttachment string
 	PodIPv4RangeNames []string
-	// StackType is the Network's IP stack mode; empty in the API means IPv4
-	// and is normalised to IPv4StackType here. IPv6 pod ranges are published
-	// only for Networks whose StackType includes IPv6: the /96 belongs to the
-	// interface, several Networks may share an interface, and a dual-stack
-	// subnet can host Networks that are deliberately IPv4-only.
+	// `StackType` is the Network's IP stack mode; empty in the API means IPv4
+	// and is normalised to `IPv4StackType` here. Under strict stack equality
+	// for additional networks (`go/mn-ipv6-design` Option 2), an IPv4-only
+	// additional Network is skipped on a dual-stack interface (`nicStack !=
+	// netStack`), though an IPv4-only `NodePool` in a dual-stack subnet still
+	// yields an IPv4-only interface. The `default` network retains capability
+	// matching so IPv4 clusters continue working on dual-stack subnets.
 	StackType networkv1.StackType
+	// ExternalIPv4 and ExternalIPv6 report whether pod IPv4 / IPv6 allocation for
+	// this Network is managed externally (IPAMMode=External / ExternalDHCP4 or
+	// IPAMMode6=External). External families are excluded from NNC.Status.PodCIDRs.
+	ExternalIPv4 bool
+	ExternalIPv6 bool
 	// Ready reports whether the Network carries Ready=True (the default
 	// network is always considered Ready). A Network that is indexed but not
 	// Ready still *claims* its ranges, so that nothing else can absorb them,
 	// but the controllers neither allocate on it nor publish its ranges.
 	Ready bool
+}
+
+// needsNNCPublication reports whether any active IP family on this Network
+// relies on GCP internal IPAM and therefore requires a NodeNetworkConfig entry
+// on matching nodes. For dual-stack networks, returns true if at least one
+// family (IPv4 or IPv6) is internal so a mixed internal+external network still
+// receives a NodeNetworkConfig for its internal family; per-family range
+// publishers still filter ExternalIPv4 and ExternalIPv6 individually.
+func (p NetworkParams) needsNNCPublication() bool {
+	switch p.StackType {
+	case networkv1.IPv6StackType:
+		return !p.ExternalIPv6
+	case networkv1.DualStackType:
+		return !p.ExternalIPv4 || !p.ExternalIPv6
+	default:
+		return !p.ExternalIPv4
+	}
 }
 
 type vpcSubnetRangeKey struct {
@@ -86,8 +110,8 @@ type NetworkResolver struct {
 
 	// Derived lookup tables, rebuilt whenever networks or gnps change.
 	byNetworkName    map[string]NetworkParams
-	byAttachment     map[string]string
-	byVPCSubnetRange map[vpcSubnetRangeKey]string
+	byAttachment     map[string][]string
+	byVPCSubnetRange map[vpcSubnetRangeKey][]string
 
 	// onChange is invoked, outside the lock, after an index rebuild that
 	// changes the resolved tables. It is fixed at construction and never
@@ -116,8 +140,8 @@ func NewNetworkResolver(
 		networks:         make(map[string]*networkv1.Network),
 		gnps:             make(map[string]*networkv1.GKENetworkParamSet),
 		byNetworkName:    make(map[string]NetworkParams),
-		byAttachment:     make(map[string]string),
-		byVPCSubnetRange: make(map[vpcSubnetRangeKey]string),
+		byAttachment:     make(map[string][]string),
+		byVPCSubnetRange: make(map[vpcSubnetRangeKey][]string),
 		onChange:         append([]func(){}, onChange...),
 	}
 
@@ -255,8 +279,8 @@ func (r *NetworkResolver) DeleteGNP(name string) {
 // (VPC, subnet, range) or attachment, the winner is deterministic.
 func (r *NetworkResolver) rebuildIndexLocked() bool {
 	byNetworkName := make(map[string]NetworkParams, len(r.networks))
-	byAttachment := make(map[string]string)
-	byVPCSubnetRange := make(map[vpcSubnetRangeKey]string)
+	byAttachment := make(map[string][]string)
+	byVPCSubnetRange := make(map[vpcSubnetRangeKey][]string)
 
 	names := make([]string, 0, len(r.networks))
 	for name := range r.networks {
@@ -292,6 +316,9 @@ func (r *NetworkResolver) rebuildIndexLocked() bool {
 		if stackType == "" {
 			stackType = networkv1.IPv4StackType
 		}
+		externalIPv4 := (nw.Spec.IPAMMode != nil && *nw.Spec.IPAMMode == networkv1.ExternalMode) ||
+			(nw.Spec.ExternalDHCP4 != nil && *nw.Spec.ExternalDHCP4)
+		externalIPv6 := nw.Spec.IPAMMode6 != nil && *nw.Spec.IPAMMode6 == networkv1.ExternalMode
 
 		byNetworkName[nw.Name] = NetworkParams{
 			NetworkName:       nw.Name,
@@ -301,15 +328,16 @@ func (r *NetworkResolver) rebuildIndexLocked() bool {
 			NetworkAttachment: gnp.Spec.NetworkAttachment,
 			PodIPv4RangeNames: rangeNames,
 			StackType:         stackType,
+			ExternalIPv4:      externalIPv4,
+			ExternalIPv6:      externalIPv6,
 			Ready:             ready,
 		}
 
 		if att := canonicalSubnetwork(gnp.Spec.NetworkAttachment); att != "" {
-			if prev, dup := byAttachment[att]; dup {
-				klog.Warningf("Networks %q and %q both reference network attachment %q; using %q", prev, nw.Name, att, prev)
-				continue
+			if prev := findSameStackCandidate(byNetworkName, byAttachment[att], stackType); prev != "" {
+				klog.Warningf("Networks %q and %q both claim network attachment %q with stackType %q; using %q", prev, nw.Name, att, stackType, prev)
 			}
-			byAttachment[att] = nw.Name
+			byAttachment[att] = append(byAttachment[att], nw.Name)
 			continue
 		}
 
@@ -323,11 +351,10 @@ func (r *NetworkResolver) rebuildIndexLocked() bool {
 			if key.rangeName == "" {
 				continue
 			}
-			if prev, dup := byVPCSubnetRange[key]; dup {
-				klog.Warningf("Networks %q and %q both claim secondary range %q in subnet %q; using %q", prev, nw.Name, key.rangeName, subnet, prev)
-				continue
+			if prev := findSameStackCandidate(byNetworkName, byVPCSubnetRange[key], stackType); prev != "" {
+				klog.Warningf("Networks %q and %q both claim secondary range %q in subnet %q with stackType %q; using %q", prev, nw.Name, key.rangeName, subnet, stackType, prev)
 			}
-			byVPCSubnetRange[key] = nw.Name
+			byVPCSubnetRange[key] = append(byVPCSubnetRange[key], nw.Name)
 		}
 	}
 
@@ -403,31 +430,64 @@ func (r *NetworkResolver) readyNetworks(excludeDefault bool) []NetworkParams {
 	return out
 }
 
-// networkByAttachment returns the Network whose GNP references the given
-// network attachment (URL or short name), and whether it is Ready.
-func (r *NetworkResolver) networkByAttachment(attachment string) (name string, ready, ok bool) {
+// findSameStackCandidate returns the first candidate Network sharing stackType,
+// if any, so duplicate-claim warnings trigger only for conflicting stacks while
+// disjoint-stack Networks sharing a range across node pools remain quiet.
+func findSameStackCandidate(byNetworkName map[string]NetworkParams, candidates []string, stackType networkv1.StackType) string {
+	for _, name := range candidates {
+		if byNetworkName[name].StackType == stackType {
+			return name
+		}
+	}
+	return ""
+}
+
+// resolveForInterfaceLocked picks the first claiming Network compatible with
+// iface's stack type; if none match, it falls back to the first claimer so
+// callers still report the stack mismatch rather than leaving the range unclaimed.
+func (r *NetworkResolver) resolveForInterfaceLocked(candidates []string, iface *networkInterface) (NetworkParams, bool) {
+	var fallback NetworkParams
+	var hasFallback bool
+	for _, name := range candidates {
+		params, ok := r.byNetworkName[name]
+		if !ok {
+			continue
+		}
+		if iface == nil || interfaceMatchesNetworkStack(params, iface) {
+			params.PodIPv4RangeNames = append([]string(nil), params.PodIPv4RangeNames...)
+			return params, true
+		}
+		if !hasFallback {
+			params.PodIPv4RangeNames = append([]string(nil), params.PodIPv4RangeNames...)
+			fallback = params
+			hasFallback = true
+		}
+	}
+	return fallback, hasFallback
+}
+
+// networkByAttachmentForInterface returns the claiming Network parameters for
+// the given network attachment, preferring candidates compatible with iface's
+// stack type when multiple Networks share an attachment across node pools.
+func (r *NetworkResolver) networkByAttachmentForInterface(attachment string, iface *networkInterface) (NetworkParams, bool) {
 	if r == nil {
-		return "", false, false
+		return NetworkParams{}, false
 	}
 	att := canonicalSubnetwork(attachment)
 	if att == "" {
-		return "", false, false
+		return NetworkParams{}, false
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	name, ok = r.byAttachment[att]
-	if !ok {
-		return "", false, false
-	}
-	return name, r.byNetworkName[name].Ready, true
+	return r.resolveForInterfaceLocked(r.byAttachment[att], iface)
 }
 
-// networkByVPCSubnetRange returns the Network whose GNP lists rangeName as a
-// pod range in the given VPC and subnetwork (URLs or short names), and whether
-// it is Ready.
-func (r *NetworkResolver) networkByVPCSubnetRange(vpc, subnet, rangeName string) (name string, ready, ok bool) {
+// networkByVPCSubnetRangeForInterface returns the claiming Network parameters
+// for (vpc, subnet, rangeName), preferring candidates compatible with iface's
+// stack type when multiple Networks share a range across heterogeneous pools.
+func (r *NetworkResolver) networkByVPCSubnetRangeForInterface(vpc, subnet, rangeName string, iface *networkInterface) (NetworkParams, bool) {
 	if r == nil {
-		return "", false, false
+		return NetworkParams{}, false
 	}
 	key := vpcSubnetRangeKey{
 		vpc:       canonicalSubnetwork(vpc),
@@ -435,13 +495,23 @@ func (r *NetworkResolver) networkByVPCSubnetRange(vpc, subnet, rangeName string)
 		rangeName: strings.TrimSpace(rangeName),
 	}
 	if key.vpc == "" || key.subnet == "" || key.rangeName == "" {
-		return "", false, false
+		return NetworkParams{}, false
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	name, ok = r.byVPCSubnetRange[key]
-	if !ok {
-		return "", false, false
-	}
-	return name, r.byNetworkName[name].Ready, true
+	return r.resolveForInterfaceLocked(r.byVPCSubnetRange[key], iface)
+}
+
+// networkByAttachment returns the lexically first Network whose GNP references
+// the given network attachment (URL or short name), and whether it is Ready.
+func (r *NetworkResolver) networkByAttachment(attachment string) (name string, ready, ok bool) {
+	params, ok := r.networkByAttachmentForInterface(attachment, nil)
+	return params.NetworkName, params.Ready, ok
+}
+
+// networkByVPCSubnetRange returns the lexically first Network whose GNP lists
+// rangeName as a pod range in the given VPC and subnetwork, and whether it is Ready.
+func (r *NetworkResolver) networkByVPCSubnetRange(vpc, subnet, rangeName string) (name string, ready, ok bool) {
+	params, ok := r.networkByVPCSubnetRangeForInterface(vpc, subnet, rangeName, nil)
+	return params.NetworkName, params.Ready, ok
 }

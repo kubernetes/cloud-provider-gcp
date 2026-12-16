@@ -94,9 +94,9 @@ func TestResolveKubernetesNetworkName(t *testing.T) {
 		subnetURL = "https://www.googleapis.com/compute/v1/projects/p/regions/us-central1/subnetworks/custom-subnet"
 		attURL    = "https://www.googleapis.com/compute/v1/projects/p/regions/us-central1/networkAttachments/my-psc-att"
 	)
-	nic0 := &networkInterface{Name: "nic0", Network: vpcURL, Subnetwork: subnetURL}
-	nic1 := &networkInterface{Name: "nic1", Network: vpcURL, Subnetwork: subnetURL}
-	psc := &networkInterface{Name: "nic2", NetworkAttachment: attURL}
+	nic0 := &networkInterface{Name: "nic0", Network: vpcURL, Subnetwork: subnetURL, NetworkIP: "10.0.0.1"}
+	nic1 := &networkInterface{Name: "nic1", Network: vpcURL, Subnetwork: subnetURL, NetworkIP: "10.0.0.2"}
+	psc := &networkInterface{Name: "nic2", NetworkAttachment: attURL, NetworkIP: "10.0.0.3"}
 
 	resolver := newTestResolver(map[string]networkv1.GKENetworkParamSetSpec{
 		"red-net":  {VPC: "custom-vpc", VPCSubnet: "custom-subnet", PodIPv4Ranges: podRanges("red-pods")},
@@ -271,10 +271,30 @@ func TestResolveGCENetworkURL(t *testing.T) {
 	})
 	notReadyResolver.UpsertNetwork(l3Network("blue-net", "blue-gnp"))
 
-	nic0 := &networkInterface{Name: "nic0", Network: clusterNetURL, Subnetwork: clusterSubURL}
-	nic0OtherSubnet := &networkInterface{Name: "nic0", Network: clusterNetURL, Subnetwork: otherSubURL}
-	nic1 := &networkInterface{Name: "nic1", Network: blueNetURL, Subnetwork: blueSubURL}
-	psc := &networkInterface{Name: "nic2", NetworkAttachment: attURL}
+	nic0 := &networkInterface{Name: "nic0", Network: clusterNetURL, Subnetwork: clusterSubURL, NetworkIP: "10.0.0.1"}
+	nic0OtherSubnet := &networkInterface{Name: "nic0", Network: clusterNetURL, Subnetwork: otherSubURL, NetworkIP: "10.0.1.1"}
+	nic1 := &networkInterface{Name: "nic1", Network: blueNetURL, Subnetwork: blueSubURL, NetworkIP: "10.0.2.1"}
+	nic1DualStack := &networkInterface{Name: "nic1", Network: blueNetURL, Subnetwork: blueSubURL, NetworkIP: "10.0.2.1", IPv6Address: "fd20:1::1"}
+	psc := &networkInterface{Name: "nic2", NetworkAttachment: attURL, NetworkIP: "10.0.3.1"}
+
+	extResolver := NewNetworkResolver(nil, nil)
+	extResolver.UpsertGNP(&networkv1.GKENetworkParamSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "blue-gnp"},
+		Spec:       networkv1.GKENetworkParamSetSpec{VPC: "blue-vpc", VPCSubnet: "blue-subnet", PodIPv4Ranges: podRanges("blue-pods")},
+	})
+	blueExt := readyL3Network("blue-net", "blue-gnp")
+	extMode := networkv1.ExternalMode
+	blueExt.Spec.IPAMMode = &extMode
+	extResolver.UpsertNetwork(blueExt)
+
+	dualDefaultResolver := NewNetworkResolver(nil, nil)
+	dualDefaultResolver.UpsertGNP(&networkv1.GKENetworkParamSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+		Spec:       networkv1.GKENetworkParamSetSpec{VPC: "custom-vpc", VPCSubnet: "custom-subnet", PodIPv4Ranges: podRanges("default-pods")},
+	})
+	dualDefault := l3Network("default", "default")
+	dualDefault.Spec.StackType = networkv1.DualStackType
+	dualDefaultResolver.UpsertNetwork(dualDefault)
 
 	tests := []struct {
 		name     string
@@ -294,6 +314,10 @@ func TestResolveGCENetworkURL(t *testing.T) {
 		{name: "additional network with no matching interface", cloud: cloud, resolver: resolver, netName: "blue-net", ifaces: []*networkInterface{nic0}, wantErr: true},
 		{name: "unknown network", cloud: cloud, resolver: resolver, netName: "green-net", ifaces: []*networkInterface{nic0}, wantErr: true},
 		{name: "not-Ready network", cloud: cloud, resolver: notReadyResolver, netName: "blue-net", ifaces: []*networkInterface{nic0, nic1}, wantErr: true},
+		{name: "external IPv4 network rejected", cloud: cloud, resolver: extResolver, netName: "blue-net", ifaces: []*networkInterface{nic0, nic1}, wantErr: true},
+		{name: "IPv4 additional network rejected on dual-stack interface", cloud: cloud, resolver: resolver, netName: "blue-net", ifaces: []*networkInterface{nic0, nic1DualStack}, wantErr: true},
+		{name: "dual-stack default network rejected on IPv4-only interface", cloud: cloud, resolver: dualDefaultResolver, netName: "default", ifaces: []*networkInterface{nic0}, wantErr: true},
+		{name: "dual-stack default network off-subnet fallback rejected on IPv4-only interface", cloud: cloud, resolver: dualDefaultResolver, netName: "default", ifaces: []*networkInterface{nic0OtherSubnet}, wantErr: true},
 		{name: "unknown network without resolver", cloud: cloud, netName: "blue-net", ifaces: []*networkInterface{nic0, nic1}, wantErr: true},
 		{name: "nil cloud", resolver: resolver, netName: "default", ifaces: []*networkInterface{nic0}, wantErr: true},
 		{name: "default with unconfigured cluster URL", cloud: emptyCloud, netName: "default", ifaces: []*networkInterface{nic0}, wantErr: true},
@@ -495,5 +519,33 @@ func TestNetworkResolver_InformerDriven(t *testing.T) {
 	r.handleNetworkDelete(cache.DeletedFinalStateUnknown{Key: "blue-net", Obj: readyL3Network("blue-net", "blue-gnp")})
 	if _, ok := r.LookupNetworkParams("blue-net"); ok {
 		t.Error("tombstoned Network delete was not applied")
+	}
+}
+
+// TestNetworkResolver_SharedRangeDistinctStacks verifies that when Networks
+// with distinct StackTypes share a secondary range or attachment across
+// heterogeneous node pools, range attribution matches each interface's stack.
+func TestNetworkResolver_SharedRangeDistinctStacks(t *testing.T) {
+	r := NewNetworkResolver(nil, nil)
+	r.UpsertGNP(gnp("sec1-l3-gnp", "sec1-vpc", "sec1-sub", "sec1-pods-a"))
+
+	dual := readyL3Network("net-dual", "sec1-l3-gnp")
+	dual.Spec.StackType = networkv1.DualStackType
+	r.UpsertNetwork(dual)
+
+	v4 := readyL3Network("net-v4", "sec1-l3-gnp")
+	v4.Spec.StackType = networkv1.IPv4StackType
+	r.UpsertNetwork(v4)
+
+	v4Iface := &networkInterface{Name: "nic1", Network: "sec1-vpc", Subnetwork: "sec1-sub", NetworkIP: "192.168.10.4"}
+	dualIface := &networkInterface{Name: "nic1", Network: "sec1-vpc", Subnetwork: "sec1-sub", NetworkIP: "192.168.10.5", IPv6Address: "fd20:566:2b3b::1:0:0"}
+
+	gotV4, err := resolveKubernetesNetworkName(r, v4Iface, "sec1-pods-a")
+	if err != nil || gotV4 != "net-v4" {
+		t.Errorf("IPV4_ONLY interface resolved to (%q, %v), want (\"net-v4\", nil)", gotV4, err)
+	}
+	gotDual, err := resolveKubernetesNetworkName(r, dualIface, "sec1-pods-a")
+	if err != nil || gotDual != "net-dual" {
+		t.Errorf("IPV4_IPV6 interface resolved to (%q, %v), want (\"net-dual\", nil)", gotDual, err)
 	}
 }

@@ -167,3 +167,60 @@ func TestPatchNodeMultiNetwork(t *testing.T) {
 		})
 	}
 }
+
+func TestPatchNodeMultiNetworkIPCapacity(t *testing.T) {
+	ipA := v1.ResourceName("networking.gke.io.networks/net-a.IP")
+	ipB := v1.ResourceName("networking.gke.io.networks/net-b.IP")
+	dev := v1.ResourceName("networking.gke.io.networks/dpdk-dev")
+	qty := func(v int64) resource.Quantity { return *resource.NewQuantity(v, resource.DecimalSI) }
+
+	testCases := []struct {
+		desc        string
+		existingCap v1.ResourceList
+		desiredCap  v1.ResourceList
+		wantCap     v1.ResourceList
+		wantPatches int
+	}{
+		{
+			desc:        "add and update .IP capacity while preserving non-.IP resources",
+			existingCap: v1.ResourceList{v1.ResourceCPU: qty(4), v1.ResourcePods: qty(110), dev: qty(1), ipA: qty(16)},
+			desiredCap:  v1.ResourceList{ipA: qty(128), ipB: qty(32768)},
+			wantCap:     v1.ResourceList{v1.ResourceCPU: qty(4), v1.ResourcePods: qty(110), dev: qty(1), ipA: qty(128), ipB: qty(32768)},
+			wantPatches: 1,
+		},
+		{
+			desc:        "delete stale .IP keys with null without touching device keys",
+			existingCap: v1.ResourceList{v1.ResourceCPU: qty(4), dev: qty(1), ipA: qty(128), ipB: qty(32768)},
+			desiredCap:  v1.ResourceList{ipA: qty(128)},
+			wantCap:     v1.ResourceList{v1.ResourceCPU: qty(4), dev: qty(1), ipA: qty(128)},
+			wantPatches: 1,
+		},
+		{
+			desc:        "noop when desired .IP keys match existing",
+			existingCap: v1.ResourceList{v1.ResourceCPU: qty(4), ipA: qty(128)},
+			desiredCap:  v1.ResourceList{ipA: qty(128)},
+			wantCap:     v1.ResourceList{v1.ResourceCPU: qty(4), ipA: qty(128)},
+			wantPatches: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			handler := &testutil.FakeNodeHandler{
+				Existing:  []*v1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "node0"}, Status: v1.NodeStatus{Capacity: tc.existingCap.DeepCopy()}}},
+				Clientset: fake.NewSimpleClientset(),
+			}
+			if err := PatchNodeMultiNetworkIPCapacity(handler, "node0", tc.existingCap, tc.desiredCap); err != nil {
+				t.Fatalf("PatchNodeMultiNetworkIPCapacity() unexpected error: %v", err)
+			}
+			if handler.RequestCount != tc.wantPatches {
+				t.Fatalf("patch requests = %d, want %d", handler.RequestCount, tc.wantPatches)
+			}
+			if tc.wantPatches > 0 {
+				if diff := cmp.Diff(tc.wantCap, handler.GetUpdatedNodesCopy()[0].Status.Capacity); diff != "" {
+					t.Fatalf("capacity mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
