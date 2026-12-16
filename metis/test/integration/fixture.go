@@ -48,7 +48,6 @@ import (
 	gcloud "github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud"
 	"github.com/GoogleCloudPlatform/k8s-cloud-provider/pkg/cloud/meta"
 	"github.com/go-logr/logr"
-	computebeta "google.golang.org/api/compute/v0.beta"
 	compute "google.golang.org/api/compute/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -222,65 +221,6 @@ func NewFixture(t *testing.T) *Fixture {
 	})
 
 	return f
-}
-
-// updateNetworkInterfaceHook emulates GCE's updateNetworkInterface on the mock
-// instance store: it enforces the interface fingerprint and resolves "/28"
-// placeholders into concrete ranges.
-func (f *Fixture) updateNetworkInterfaceHook(_ context.Context, key *meta.Key, ifaceName string, iface *computebeta.NetworkInterface, mock *gcloud.MockBetaInstances, _ ...gcloud.Option) error {
-	mock.Lock.Lock()
-	defer mock.Lock.Unlock()
-
-	obj, ok := mock.Objects[*key]
-	if !ok {
-		return fmt.Errorf("instance %v not found in mock store", key)
-	}
-	instance := obj.ToBeta()
-	for i, ni := range instance.NetworkInterfaces {
-		if ni.Name != ifaceName {
-			continue
-		}
-		if ni.Fingerprint != "" && iface.Fingerprint != ni.Fingerprint {
-			return fmt.Errorf("stale fingerprint for interface %q: got %q, want %q", ifaceName, iface.Fingerprint, ni.Fingerprint)
-		}
-		instance.NetworkInterfaces[i].AliasIpRanges = f.resolveAliasRanges(iface.AliasIpRanges)
-		instance.NetworkInterfaces[i].Fingerprint = fmt.Sprintf("fingerprint-%d", f.fingerprintSeq.Add(1))
-		mock.Objects[*key] = &gcloud.MockInstancesObj{Obj: instance}
-		return nil
-	}
-	return fmt.Errorf("network interface %q not found on mock instance %v", ifaceName, key)
-}
-
-func (f *Fixture) resolveAliasRanges(ranges []*computebeta.AliasIpRange) []*computebeta.AliasIpRange {
-	resolved := make([]*computebeta.AliasIpRange, 0, len(ranges))
-	for _, r := range ranges {
-		out := *r
-		if len(out.IpCidrRange) > 0 && out.IpCidrRange[0] == '/' {
-			out.IpCidrRange = fmt.Sprintf("10.100.%d.0%s", f.aliasSeq.Add(1)-1, out.IpCidrRange)
-		}
-		resolved = append(resolved, &out)
-	}
-	return resolved
-}
-
-// GCEAliasRanges returns the CIDRs of all alias IP ranges currently attached to
-// the fake GCE instance's primary interface.
-func (f *Fixture) GCEAliasRanges() []string {
-	f.t.Helper()
-	inst, err := f.gce.Compute().BetaInstances().Get(f.ctx, meta.ZonalKey(nodeName, defaultZone))
-	if err != nil {
-		f.t.Fatalf("failed to get fake GCE instance: %v", err)
-	}
-	for _, iface := range inst.NetworkInterfaces {
-		if iface.Name == "nic0" {
-			var ranges []string
-			for _, r := range iface.AliasIpRanges {
-				ranges = append(ranges, r.IpCidrRange)
-			}
-			return ranges
-		}
-	}
-	return nil
 }
 
 // Eventually polls cond until all assertions pass or the timeout elapses. If
