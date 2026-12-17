@@ -49,6 +49,13 @@ const (
 	GKEUnmanagedNodeLabelKey = "components.gke.io/gke-unmanaged-node"
 	// GKEUnmanagedNodeLabelValue is the label value used to identify nodes that should be ignored by GKE controllers.
 	GKEUnmanagedNodeLabelValue = "true"
+	// DPv2UnifiedCNILabelKey is the node label whose underscore-delimited value
+	// lists enabled Dataplane V2 unified CNI feature tokens on the node.
+	DPv2UnifiedCNILabelKey = "cloud.google.com/gke-dpv2-unified-cni"
+	// DPv2UnifiedCNIMNIPv6Token indicates that the node's datapath supports
+	// multi-network IPv6 and dual-stack pod connectivity (including IPv6Address
+	// in north-interfaces and IPv6/dual-stack *.IP capacity).
+	DPv2UnifiedCNIMNIPv6Token = "mn-ipv6"
 )
 
 // GKEFilteringNodeInformer wraps a NodeInformer to filter out unmanaged nodes from the lister.
@@ -230,6 +237,25 @@ func PatchNodeCIDRs(c clientset.Interface, node types.NodeName, cidrs []string) 
 func IsMultiNetworkIPResource(name v1.ResourceName) bool {
 	s := name.String()
 	return strings.HasPrefix(s, networkv1.NetworkResourceKeyPrefix) && strings.HasSuffix(s, ".IP")
+}
+
+// HasDPv2UnifiedCNIToken reports whether node carries token in the
+// underscore-delimited cloud.google.com/gke-dpv2-unified-cni label value.
+// Used to gate multi-network IPv6 features on node dataplane readiness.
+func HasDPv2UnifiedCNIToken(node *v1.Node, token string) bool {
+	if node == nil || token == "" {
+		return false
+	}
+	val := node.Labels[DPv2UnifiedCNILabelKey]
+	if val == "" {
+		return false
+	}
+	for _, entry := range strings.Split(val, "_") {
+		if entry == token {
+			return true
+		}
+	}
+	return false
 }
 
 // PatchNodeMultiNetworkAnnotations patches only the Node's multi-network
