@@ -139,14 +139,15 @@ func New(
 				svc, ok := cur.(*v1.Service)
 				// Check cleanup here can provide a remedy when controller failed to handle
 				// changes before it exiting (e.g. crashing, restart, etc.).
-				if ok && (WantsLoadBalancer(svc) || needsCleanup(svc)) {
+				// GKE: no needsCleanup here, the default controller sets the same finalizer.
+				if ok && WantsLoadBalancer(svc) {
 					s.enqueueService(cur)
 				}
 			},
 			UpdateFunc: func(old, cur interface{}) {
 				oldSvc, ok1 := old.(*v1.Service)
 				curSvc, ok2 := cur.(*v1.Service)
-				if ok1 && ok2 && (needsUpdate(oldSvc, curSvc) || needsCleanup(curSvc)) {
+				if ok1 && ok2 && shouldEnqueueOnUpdate(oldSvc, curSvc) {
 					s.enqueueService(cur)
 				}
 			},
@@ -334,6 +335,13 @@ func (c *Controller) processServiceCreateOrUpdate(ctx context.Context, service *
 		if err := c.processLoadBalancerDelete(ctx, cachedService.state, key); err != nil {
 			return err
 		}
+	}
+	// GKE: a stale retry keyed by name can reach a Service of the default
+	// controller; its !WantsLoadBalancer branch would delete that load balancer.
+	if isUnmanagedLoadBalancer(service) {
+		klog.V(4).Infof("Ignoring service %s: load balancer is not managed by this controller", key)
+		c.cache.delete(key)
+		return nil
 	}
 	// Always cache the service, we need the info for service deletion in case
 	// when load balancer cleanup is not handled via finalizer.
