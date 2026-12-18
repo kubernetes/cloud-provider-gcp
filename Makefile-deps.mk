@@ -39,8 +39,8 @@ install-test-cluster-deps: ## Install kubetest2 and other dependencies.
 	trap 'rm -rf "$$TEMP_DIR"' EXIT; \
 	git clone --depth 1 https://github.com/kubernetes/kops.git "$$TEMP_DIR"; \
 	cd "$$TEMP_DIR/tests/e2e" && GOBIN=$(LOCAL_BIN) go install ./kubetest2-kops ./kubetest2-tester-kops
-	@echo "Downloading latest green kOps binary..."
-	@KOPS_BASE_URL=$$(curl -s https://storage.googleapis.com/k8s-staging-kops/kops/releases/markers/master/latest-ci-updown-green.txt); \
+	@echo "Downloading latest kOps CI binary..."
+	@KOPS_BASE_URL=$$(curl -s https://storage.googleapis.com/k8s-staging-kops/kops/releases/markers/master/latest-ci.txt); \
 	mkdir -p $(LOCAL_BIN); \
 	wget -qO $(LOCAL_BIN)/kops.tmp $${KOPS_BASE_URL}/linux/amd64/kops; \
 	chmod +x $(LOCAL_BIN)/kops.tmp; \
