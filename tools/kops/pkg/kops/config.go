@@ -203,7 +203,7 @@ func latestK8sVersion() (string, error) {
 }
 
 func latestKopsVersion() (string, error) {
-	return versionFromURL("https://storage.googleapis.com/k8s-staging-kops/kops/releases/markers/master/latest-ci-updown-green.txt")
+	return versionFromURL("https://storage.googleapis.com/k8s-staging-kops/kops/releases/markers/master/latest-ci.txt")
 }
 
 func versionFromURL(url string) (string, error) {
