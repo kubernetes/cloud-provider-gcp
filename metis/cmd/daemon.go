@@ -23,7 +23,7 @@ import (
 	"syscall"
 
 	"github.com/spf13/cobra"
-	cliflag "k8s.io/component-base/cli/flag"
+	"github.com/spf13/pflag"
 	"k8s.io/klog/v2"
 	"k8s.io/metis/pkg/daemon"
 )
@@ -31,14 +31,13 @@ import (
 func newDaemonCommand() *cobra.Command {
 	opts := newDaemonOptions()
 
-	// Define command-line flags to configure the daemon
-	fss := opts.addFlags()
-
 	cmd := &cobra.Command{
 		Use:   "daemon",
 		Short: "Run the metis daemon",
 		Run: func(cmd *cobra.Command, _ []string) {
-			cliflag.PrintFlags(cmd.Flags())
+			cmd.Flags().VisitAll(func(f *pflag.Flag) {
+				klog.V(1).Infof("FLAG: --%s=%q", f.Name, f.Value)
+			})
 			var cfg daemon.Config
 			_ = opts.applyTo(&cfg)
 			d := daemon.NewDaemon(cfg)
@@ -53,9 +52,7 @@ func newDaemonCommand() *cobra.Command {
 		},
 	}
 
-	for _, f := range fss.FlagSets {
-		cmd.Flags().AddFlagSet(f)
-	}
+	opts.addFlags(cmd.Flags())
 
 	return cmd
 }

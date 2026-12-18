@@ -11,8 +11,6 @@ ADDITIONAL_IMAGE_TAGS ?=
 
 # Version metadata strictly computed by the internal repository state
 GIT_VERSION := $(shell git describe --tags --always --dirty | sed 's|.*/||' | tr -cd '[:alnum:].-')
-GIT_COMMIT  := $(shell git rev-parse HEAD)
-BUILD_DATE  := $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 
 # Extract short SHA natively via git, explicitly appending -dirty if uncommitted modifications are detected
 SHORT_SHA := $(shell git rev-parse --short HEAD)$(shell git diff-index --quiet HEAD -- || echo "-dirty")
@@ -20,12 +18,6 @@ SHORT_SHA := $(shell git rev-parse --short HEAD)$(shell git diff-index --quiet H
 # Build the list of all UNIQUE applicable tags and map them to -t arguments
 ALL_TAGS := $(sort $(GIT_VERSION) $(SHORT_SHA) $(ADDITIONAL_IMAGE_TAGS))
 DOCKER_TAG_ARGS := $(foreach tag,$(ALL_TAGS),-t $(IMAGE_REGISTRY)/$(IMAGE_NAME):$(tag))
-
-# Standard K8s versioning - injected via linker flags at build time.
-VERSION_LDFLAGS := \
-  -X 'k8s.io/component-base/version.gitVersion=$(GIT_VERSION)' \
-  -X 'k8s.io/component-base/version.gitCommit=$(GIT_COMMIT)' \
-  -X 'k8s.io/component-base/version.buildDate=$(BUILD_DATE)'
 
 # GLIBC Compatibility Test Image
 #
@@ -65,7 +57,7 @@ verify: vet lint ## Run both vet and lint checks.
 .PHONY: build
 build: ## Build the Metis binary locally using workspace dependencies.
 	@mkdir -p bin
-	CGO_ENABLED=1 go build -a -o bin/metis -ldflags "$(VERSION_LDFLAGS)" ./cmd
+	CGO_ENABLED=1 go build -a -o bin/metis ./cmd
 
 .PHONY: test
 test: ## Run the Go tests.
@@ -86,11 +78,6 @@ clean: ## Clean up build artifacts.
 
 ##@ Docker
 
-DOCKER_BUILD_ARGS := \
-	--build-arg GIT_VERSION=$(GIT_VERSION) \
-	--build-arg GIT_COMMIT=$(GIT_COMMIT) \
-	--build-arg BUILD_DATE=$(BUILD_DATE)
-
 .PHONY: init-buildx
 init-buildx: ## Initialize the docker buildx multi-arch builder if it doesn't exist.
 	@if ! docker buildx inspect builder > /dev/null 2>&1; then \
@@ -103,7 +90,6 @@ init-buildx: ## Initialize the docker buildx multi-arch builder if it doesn't ex
 build-tarball: init-buildx ## Build the multi-arch image as an OCI tarball.
 	@echo "Building OCI tarball for multi-arch image: $(IMAGE_NAME)..."
 	docker buildx build --platform $(ALL_PLATFORMS) \
-		$(DOCKER_BUILD_ARGS) \
 		--output=type=oci,dest=$(OCI_TARBALL_PATH) \
 		--provenance=false \
 		--sbom=false .
@@ -113,12 +99,11 @@ push-image: init-buildx ## Build and push the multi-arch image.
 	@echo "Building and Pushing multi-arch image: $(IMAGE_REGISTRY)/$(IMAGE_NAME)..."
 	@echo "Applying tags: $(ALL_TAGS)..."
 	docker buildx build --platform $(ALL_PLATFORMS) \
-		$(DOCKER_BUILD_ARGS) \
 		$(DOCKER_TAG_ARGS) --push .
 
 .PHONY: build-image-local
 build-image-local:
-	docker buildx build $(DOCKER_BUILD_ARGS) -t metis-candidate --load .
+	docker buildx build -t metis-candidate --load .
 
 _tmp/metis-candidate: build-image-local
 	@mkdir -p _tmp

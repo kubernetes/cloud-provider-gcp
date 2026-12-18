@@ -17,7 +17,7 @@ limitations under the License.
 package main
 
 import (
-	cliflag "k8s.io/component-base/cli/flag"
+	"github.com/spf13/pflag"
 	"k8s.io/metis/pkg"
 	"k8s.io/metis/pkg/daemon"
 	"k8s.io/metis/pkg/ipam"
@@ -35,22 +35,18 @@ func newDaemonOptions() *daemonOptions {
 	}
 }
 
-// addFlags returns flags for the metis daemon options by section name.
-func (o *daemonOptions) addFlags() cliflag.NamedFlagSets {
-	fss := cliflag.NamedFlagSets{}
-	if o == nil {
-		return fss
+// addFlags registers daemon flags to the specified FlagSet.
+func (o *daemonOptions) addFlags(fs *pflag.FlagSet) {
+	if o == nil || fs == nil {
+		return
 	}
 
-	fs := fss.FlagSet("daemon")
 	fs.DurationVar(&o.MonitorInterval, "monitor-interval", daemon.DefaultMonitorInterval, "Monitor interval (e.g., 5s, 1m). 0 or negative values will be interpreted as the default value.")
 	fs.DurationVar(&o.ReleaseCooldown, "release-cooldown", ipam.DefaultReleaseCooldown, "Release cooldown duration (e.g., 5m). 0 or negative values will be interpreted as the default value.")
 	fs.StringVar(&o.DBPath, "db-path", pkg.DefaultDBPath, "Path to the SQLite database file")
 	fs.StringVar(&o.SocketPath, "socket-path", pkg.DefaultSockPath, "Path to the Unix domain socket")
 	fs.DurationVar(&o.DrainingExpiration, "draining-expiration", daemon.DefaultDrainingExpiration, "Draining expiration duration (e.g., 5h). 0 or negative values will be interpreted as the default value.")
 	fs.DurationVar(&o.SustainedLowUtilizationDuration, "sustained-low-utilization-duration", daemon.DefaultSustainedLowUtilizationDuration, "Sustained low utilization duration (e.g., 8h). 0 or negative values will be interpreted as the default value.")
-
-	return fss
 }
 
 // applyTo fills up the daemon config with options.
