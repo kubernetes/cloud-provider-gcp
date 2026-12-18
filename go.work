@@ -5,6 +5,7 @@ toolchain go1.27.4
 use (
 	.
 	./metis
+	./metis/test/integration
 	./providers
 	./test/e2e
 )

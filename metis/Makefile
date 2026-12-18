@@ -54,6 +54,7 @@ fmt: ## Format the Go source code.
 .PHONY: vet
 vet: ## Run standard go vet.
 	go vet ./...
+	cd test/integration && go vet ./...
 
 .PHONY: lint
 lint: ## Run style and static analysis checks.
@@ -70,6 +71,10 @@ build: ## Build the Metis binary locally using workspace dependencies.
 .PHONY: test
 test: ## Run the Go tests.
 	go test ./...
+
+.PHONY: integration-test
+integration-test: ## Run the daemon + CCM dynamic pod IP controller integration tests (separate module).
+	cd test/integration && go test -race ./...
 
 .PHONY: proto
 proto: ## Generate code from proto files.

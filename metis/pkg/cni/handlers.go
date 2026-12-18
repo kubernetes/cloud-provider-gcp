@@ -36,6 +36,12 @@ func (p *Plugin) CmdAdd(args *skel.CmdArgs) error {
 	return types.PrintResult(result, result.CNIVersion)
 }
 
+// CmdAddResult executes the CNI ADD workflow and returns the parsed Result object
+// without printing to os.Stdout, enabling programmatic in-process invocation.
+func (p *Plugin) CmdAddResult(args *skel.CmdArgs) (*current.Result, error) {
+	return p.cmdAdd(args)
+}
+
 func (p *Plugin) cmdAdd(args *skel.CmdArgs) (*current.Result, error) {
 	session, err := p.prepare(args, "ADD")
 	if err != nil {
