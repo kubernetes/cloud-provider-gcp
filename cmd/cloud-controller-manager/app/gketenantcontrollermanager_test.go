@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	nodeipamconfig "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/config"
-	"k8s.io/cloud-provider/app"
+	cloudapp "k8s.io/cloud-provider/app"
 	cloudcontrollerconfig "k8s.io/cloud-provider/app/config"
 	genericcontrollermanager "k8s.io/controller-manager/app"
 	"k8s.io/controller-manager/pkg/clientbuilder"
@@ -69,7 +69,7 @@ func TestStartGKETenantControllerManager(t *testing.T) {
 			kubeClient := fake.NewSimpleClientset()
 			informerFactory := informers.NewSharedInformerFactory(kubeClient, time.Second)
 
-			initContext := app.ControllerInitContext{
+			initContext := cloudapp.ControllerInitContext{
 				ClientName: "test-client",
 			}
 

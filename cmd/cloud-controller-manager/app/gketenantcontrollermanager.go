@@ -1,7 +1,7 @@
 /*
 Copyright 2026 The Kubernetes Authors.
 */
-package main
+package app
 
 import (
 	"context"
@@ -26,7 +26,7 @@ import (
 	nodeipamconfig "k8s.io/cloud-provider-gcp/pkg/controller/nodeipam/config"
 	utilnode "k8s.io/cloud-provider-gcp/pkg/util/node"
 	"k8s.io/cloud-provider-gcp/providers/gce"
-	"k8s.io/cloud-provider/app"
+	cloudapp "k8s.io/cloud-provider/app"
 	cloudcontrollerconfig "k8s.io/cloud-provider/app/config"
 	controllermanagerapp "k8s.io/controller-manager/app"
 	"k8s.io/controller-manager/controller"
@@ -41,7 +41,7 @@ import (
 
 type gkeTenantControllerManagerConfig struct {
 	ctx               context.Context
-	initContext       app.ControllerInitContext
+	initContext       cloudapp.ControllerInitContext
 	controllerContext controllermanagerapp.ControllerContext
 	completedConfig   *cloudcontrollerconfig.CompletedConfig
 	cloud             cloudprovider.Interface
@@ -49,7 +49,7 @@ type gkeTenantControllerManagerConfig struct {
 }
 
 // startGKETenantControllerManagerWrapper is used to take cloud config as input and start the GKE TenantControllerManager controller
-func startGKETenantControllerManagerWrapper(initContext app.ControllerInitContext, completedConfig *cloudcontrollerconfig.CompletedConfig, cloud cloudprovider.Interface, nodeIPAMControllerOptions nodeipamcontrolleroptions.NodeIPAMControllerOptions) app.InitFunc {
+func startGKETenantControllerManagerWrapper(initContext cloudapp.ControllerInitContext, completedConfig *cloudcontrollerconfig.CompletedConfig, cloud cloudprovider.Interface, nodeIPAMControllerOptions nodeipamcontrolleroptions.NodeIPAMControllerOptions) cloudapp.InitFunc {
 	return func(ctx context.Context, controllerContext controllermanagerapp.ControllerContext) (controller.Interface, bool, error) {
 		mgrCfg := gkeTenantControllerManagerConfig{
 			ctx:               ctx,
