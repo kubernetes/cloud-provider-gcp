@@ -36,6 +36,7 @@ import (
 
 const (
 	gcrAuthFlow             = "gcr"
+	adcAuthFlow             = "adc"
 	dockerConfigAuthFlow    = "dockercfg"
 	dockerConfigURLAuthFlow = "dockercfg-url"
 )
@@ -62,7 +63,7 @@ type AuthFlowFlagError struct {
 
 // Error implements error.Error.
 func (a *AuthFlowFlagError) Error() string {
-	return fmt.Sprintf("invalid value %q for authFlow (must be one of %q, %q, or %q)", a.flagValue, gcrAuthFlow, dockerConfigAuthFlow, dockerConfigURLAuthFlow)
+	return fmt.Sprintf("invalid value %q for authFlow (must be one of %q, %q, %q, or %q)", a.flagValue, gcrAuthFlow, adcAuthFlow, dockerConfigAuthFlow, dockerConfigURLAuthFlow)
 }
 
 // Is implements the Is function that errors.Is checks for.
@@ -109,6 +110,8 @@ func providerFromFlow(flow string, req credentialproviderapi.CredentialProviderR
 	switch flow {
 	case gcrAuthFlow:
 		return provider.MakeRegistryProvider(transport, req.ServiceAccountToken, req.ServiceAccountAnnotations, options.IdentityProvider, options.ProjectID, options.WorkloadPool, options.STSEndpoint), nil
+	case adcAuthFlow:
+		return provider.MakeApplicationDefaultCredentialsProvider(transport), nil
 	case dockerConfigAuthFlow:
 		return provider.MakeDockerConfigProvider(transport), nil
 	case dockerConfigURLAuthFlow:
@@ -151,7 +154,7 @@ func getCredentials(options CredentialOptions) error {
 }
 
 func defineFlags(credCmd *cobra.Command, options *CredentialOptions) {
-	credCmd.Flags().StringVarP(&options.AuthFlow, "authFlow", "a", gcrAuthFlow, fmt.Sprintf("authentication flow (valid values are %q, %q, and %q)", gcrAuthFlow, dockerConfigAuthFlow, dockerConfigURLAuthFlow))
+	credCmd.Flags().StringVarP(&options.AuthFlow, "authFlow", "a", gcrAuthFlow, fmt.Sprintf("authentication flow (valid values are %q, %q, %q, and %q). %q uses Google Application Default Credentials, e.g. the credentials file named by GOOGLE_APPLICATION_CREDENTIALS.", gcrAuthFlow, adcAuthFlow, dockerConfigAuthFlow, dockerConfigURLAuthFlow, adcAuthFlow))
 	credCmd.Flags().StringVar(&options.IdentityProvider, "identity-provider", "", "Target Identity Provider URL to request federated tokens from. Only takes effect when --authFlow=gcr. If configured, it enables Workload Identity flow.")
 	credCmd.Flags().StringVar(&options.ProjectID, "project-id", "", "The GCP Project ID. Only used when --workload-pool is not set, to construct the default <project-id>.svc.id.goog workload pool; ignored if --workload-pool is set. Either --workload-pool or --project-id is required when --identity-provider is set.")
 	credCmd.Flags().StringVar(&options.WorkloadPool, "workload-pool", "", "The Workload Identity pool used in the STS audience (e.g. <project-id>.svc.id.goog, or <project-id>.<universe>.svc.id.goog in non-default universes). Takes precedence over --project-id when both are set. Either --workload-pool or --project-id is required when --identity-provider is set.")
@@ -159,7 +162,7 @@ func defineFlags(credCmd *cobra.Command, options *CredentialOptions) {
 }
 
 func validateFlags(options *CredentialOptions) error {
-	if options.AuthFlow != gcrAuthFlow && options.AuthFlow != dockerConfigAuthFlow && options.AuthFlow != dockerConfigURLAuthFlow {
+	if options.AuthFlow != gcrAuthFlow && options.AuthFlow != adcAuthFlow && options.AuthFlow != dockerConfigAuthFlow && options.AuthFlow != dockerConfigURLAuthFlow {
 		return &AuthFlowFlagError{flagValue: options.AuthFlow}
 	}
 	if options.IdentityProvider != "" && options.AuthFlow != gcrAuthFlow {
