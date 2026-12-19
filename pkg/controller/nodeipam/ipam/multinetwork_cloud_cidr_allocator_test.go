@@ -18,6 +18,7 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/cloud-provider-gcp/pkg/controller/testutil"
+	utilnode "k8s.io/cloud-provider-gcp/pkg/util/node"
 	"k8s.io/cloud-provider-gcp/providers/gce"
 )
 
@@ -857,19 +858,31 @@ func TestAdditionalNetwork_IPv6OnlyL3(t *testing.T) {
 			Ipv6Address: "2001:db9:1::110",
 		},
 	}
-	wantNorthIntf, _ := networkv1.ParseNorthInterfacesAnnotation(`[{"network":"secondary-v6","ipv6Address":"fd20:fb0:588b:0:0:2::"}]`)
+	wantWithGate, _ := networkv1.ParseNorthInterfacesAnnotation(`[{"network":"secondary-v6","ipv6Address":"fd20:fb0:588b:0:0:2::"}]`)
 
 	for _, tc := range []struct {
 		desc          string
 		networkStatus string
+		labels        map[string]string
+		wantNorth     networkv1.NorthInterfacesAnnotation
 	}{
 		{
-			desc:          "network up on node",
+			desc:          "network up on node with mn-ipv6 token",
 			networkStatus: `[{"name":"default"}, {"name":"secondary-v6"}, {"name":"secondary-ds"}]`,
+			labels:        map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-ipv6"},
+			wantNorth:     wantWithGate,
 		},
 		{
-			desc:          "network not up on node",
+			desc:          "network not up on node with mn-ipv6 token",
 			networkStatus: `[{"name":"default"}]`,
+			labels:        map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-ipv6"},
+			wantNorth:     wantWithGate,
+		},
+		{
+			desc:          "without mn-ipv6 token omits IPv6-only north-interface",
+			networkStatus: `[{"name":"default"}, {"name":"secondary-v6"}]`,
+			labels:        map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-migration"},
+			wantNorth:     networkv1.NorthInterfacesAnnotation{},
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -880,7 +893,8 @@ func TestAdditionalNetwork_IPv6OnlyL3(t *testing.T) {
 
 			node := &v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "ipv6-multinic-node",
+					Name:   "ipv6-multinic-node",
+					Labels: tc.labels,
 					Annotations: map[string]string{
 						networkv1.NodeNetworkAnnotationKey: tc.networkStatus,
 					},
@@ -899,7 +913,7 @@ func TestAdditionalNetwork_IPv6OnlyL3(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to parse north-interfaces annotation %q: %v", node.Annotations[networkv1.NorthInterfacesAnnotationKey], err)
 			}
-			if diff := cmp.Diff(wantNorthIntf, gotNorthIntf); diff != "" {
+			if diff := cmp.Diff(tc.wantNorth, gotNorthIntf); diff != "" {
 				t.Errorf("north-interfaces annotation mismatch (-want +got):\n%s", diff)
 			}
 
@@ -991,35 +1005,65 @@ func TestNorthInterfaceFor(t *testing.T) {
 	// An additional network's stack type follows its own subnet, not the
 	// cluster's, so the entry must be the same under every cluster stack type.
 	stackTypes := []clusterStackType{stackIPv4, stackIPv4IPv6, stackIPv6IPv4, stackIPv6}
+	mnIPv6Node := &v1.Node{ObjectMeta: metav1.ObjectMeta{
+		Labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-ipv6"},
+	}}
+	withoutMNIPv6Node := &v1.Node{ObjectMeta: metav1.ObjectMeta{
+		Labels: map[string]string{utilnode.DPv2UnifiedCNILabelKey: "cni-migration_mn-migration"},
+	}}
 
 	testCases := []struct {
 		desc string
+		node *v1.Node
 		nic  *compute.NetworkInterface
 		want networkv1.NorthInterface
 	}{
 		{
 			desc: "dual-stack interface populates ipAddress and internal ipv6Address",
+			node: mnIPv6Node,
 			nic:  nic(ipv4, internalIPv6),
 			want: networkv1.NorthInterface{Network: redNetworkName, IpAddress: ipv4, IPv6Address: internalIPv6},
 		},
 		{
 			desc: "interface with external IPv6 falls back to external ipv6Address",
+			node: mnIPv6Node,
 			nic:  externalIPv6NIC(),
 			want: networkv1.NorthInterface{Network: redNetworkName, IpAddress: ipv4, IPv6Address: externalIPv6},
 		},
 		{
 			desc: "IPv4-only interface leaves ipv6Address empty",
+			node: mnIPv6Node,
 			nic:  nic(ipv4, ""),
 			want: networkv1.NorthInterface{Network: redNetworkName, IpAddress: ipv4},
 		},
 		{
 			desc: "IPv6-only interface leaves ipAddress empty",
+			node: mnIPv6Node,
 			nic:  nic("", internalIPv6),
 			want: networkv1.NorthInterface{Network: redNetworkName, IPv6Address: internalIPv6},
 		},
 		{
 			desc: "malformed IPv6 is dropped rather than published",
+			node: mnIPv6Node,
 			nic:  nic(ipv4, "2001:db8:0:2::/112"),
+			want: networkv1.NorthInterface{Network: redNetworkName, IpAddress: ipv4},
+		},
+		{
+			desc: "dual-stack interface without mn-ipv6 node token omits ipv6Address",
+			node: withoutMNIPv6Node,
+			nic:  nic(ipv4, internalIPv6),
+			want: networkv1.NorthInterface{Network: redNetworkName, IpAddress: ipv4},
+		},
+		{
+			desc: "IPv6-only interface without mn-ipv6 node token leaves both addresses empty",
+			node: withoutMNIPv6Node,
+			nic:  nic("", internalIPv6),
+			want: networkv1.NorthInterface{Network: redNetworkName},
+		},
+		{
+			desc: "nil node omits ipv6Address",
+			node: nil,
+			nic:  nic(ipv4, internalIPv6),
 			want: networkv1.NorthInterface{Network: redNetworkName, IpAddress: ipv4},
 		},
 	}
@@ -1027,7 +1071,7 @@ func TestNorthInterfaceFor(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			for _, stackType := range stackTypes {
 				ca := &cloudCIDRAllocator{cloud: cloud, stackType: stackType}
-				got := ca.northInterfaceFor(red, tc.nic)
+				got := ca.northInterfaceFor(tc.node, red, tc.nic)
 				if diff := cmp.Diff(tc.want, got); diff != "" {
 					t.Fatalf("northInterfaceFor() on %q cluster mismatch (-want +got):\n%s", stackType, diff)
 				}

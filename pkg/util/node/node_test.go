@@ -224,3 +224,81 @@ func TestPatchNodeMultiNetworkIPCapacity(t *testing.T) {
 		})
 	}
 }
+
+func TestHasDPv2UnifiedCNIToken(t *testing.T) {
+	testCases := []struct {
+		desc  string
+		node  *v1.Node
+		token string
+		want  bool
+	}{
+		{
+			desc:  "nil node",
+			node:  nil,
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  false,
+		},
+		{
+			desc:  "empty token",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DPv2UnifiedCNILabelKey: "mn-ipv6"}}},
+			token: "",
+			want:  false,
+		},
+		{
+			desc:  "missing labels map",
+			node:  &v1.Node{},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  false,
+		},
+		{
+			desc:  "missing label key",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"other": "mn-ipv6"}}},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  false,
+		},
+		{
+			desc:  "empty label value",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DPv2UnifiedCNILabelKey: ""}}},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  false,
+		},
+		{
+			desc:  "exact single token",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DPv2UnifiedCNILabelKey: "mn-ipv6"}}},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  true,
+		},
+		{
+			desc:  "underscore delimited list containing token",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DPv2UnifiedCNILabelKey: "cni-migration_mn-migration_mn-ipv6"}}},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  true,
+		},
+		{
+			desc:  "underscore delimited list without token",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DPv2UnifiedCNILabelKey: "cni-migration_mn-migration"}}},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  false,
+		},
+		{
+			desc:  "partial substring does not match",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DPv2UnifiedCNILabelKey: "mn-ipv6-v2_ipv6"}}},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  false,
+		},
+		{
+			desc:  "comma delimiter does not match",
+			node:  &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DPv2UnifiedCNILabelKey: "cni-migration,mn-ipv6"}}},
+			token: DPv2UnifiedCNIMNIPv6Token,
+			want:  false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			if got := HasDPv2UnifiedCNIToken(tc.node, tc.token); got != tc.want {
+				t.Fatalf("HasDPv2UnifiedCNIToken() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
