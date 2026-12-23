@@ -16,9 +16,24 @@ limitations under the License.
 
 package service
 
-import "k8s.io/apimachinery/pkg/util/sets"
+import (
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+)
 
 var gkeCCMClasses = sets.NewString(
 	"networking.gke.io/l4-regional-external-legacy",
 	"networking.gke.io/l4-regional-internal-legacy",
 )
+
+// shouldEnqueueOnUpdate limits cleanup to managed Services: the default controller sets
+// the same finalizer. needsUpdate covers the type change that clears the class.
+func shouldEnqueueOnUpdate(oldSvc, curSvc *v1.Service) bool {
+	return needsUpdate(oldSvc, curSvc) || (needsCleanup(curSvc) && WantsLoadBalancer(curSvc))
+}
+
+// isUnmanagedLoadBalancer reports a LoadBalancer Service owned by another controller.
+// Non-LoadBalancer Services fall through so cleanup still runs after the class is cleared.
+func isUnmanagedLoadBalancer(svc *v1.Service) bool {
+	return svc.Spec.Type == v1.ServiceTypeLoadBalancer && !WantsLoadBalancer(svc)
+}
