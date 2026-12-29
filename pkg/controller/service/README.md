@@ -11,7 +11,12 @@ The primary modification in this fork is to the `WantsLoadBalancer` function in 
 
 The upstream controller ignores any service with a non-nil `loadBalancerClass`. This fork extends that logic to claim these specific classes for the GKE cloud provider. This ensures that this controller will only process services with a valid `loadBalancerClass`, while the default service controller handles all other services without a `LoadBalancerClass`.
 
-When updating this forked controller from upstream, it is critical that the custom logic in the `WantsLoadBalancer` function is preserved. The purpose of this modification is to allow the controller to manage services that have a `loadBalancerClass` set to one of the GKE-specific values mentioned above.
+The default service controller uses the same `service.kubernetes.io/load-balancer-cleanup` finalizer, so two further changes keep this controller away from its Services:
+
+- The informer handlers enqueue a Service for cleanup only if `WantsLoadBalancer` is true for it: the add handler checks `WantsLoadBalancer` alone, and the update handler uses `shouldEnqueueOnUpdate` in `controller_gke.go`. The API server clears `loadBalancerClass` when a Service's type changes away from `LoadBalancer`; that update is still enqueued by `needsUpdate`, because `WantsLoadBalancer` changes from true to false.
+- `processServiceCreateOrUpdate` ignores any `LoadBalancer` Service without one of these classes (`isUnmanagedLoadBalancer`). The work queue is keyed by name, so a retry left over from one of this controller's Services could otherwise sync a Service of the default controller recreated under the same name, and the `!WantsLoadBalancer` branch would delete its load balancer.
+
+When updating this forked controller from upstream, it is critical that the custom logic in the `WantsLoadBalancer` function, the informer handlers and `processServiceCreateOrUpdate` is preserved. The purpose of this modification is to allow the controller to manage services that have a `loadBalancerClass` set to one of the GKE-specific values mentioned above.
 
 ## Controller Startup
 
